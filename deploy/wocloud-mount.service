@@ -1,0 +1,30 @@
+[Unit]
+Description=WoCloud Rclone Crypt Mount
+After=network-online.target wocloud-webdav.service
+BindsTo=wocloud-webdav.service
+
+[Service]
+Type=notify
+User=wocloud
+Group=wocloud
+CacheDirectory=rclone-wocloud-crypt
+Environment=HOME=/var/lib/wocloud-webdav
+ExecStartPre=-/usr/bin/fusermount3 -uz /mnt/wocloud-crypt
+ExecStartPre=/opt/wocloud-webdav/wait-dav.sh
+ExecStart=/usr/bin/rclone mount wocloud-crypt: /mnt/wocloud-crypt \
+  --config /etc/rclone/wocloud.conf \
+  --cache-dir /var/cache/rclone-wocloud-crypt \
+  --allow-other \
+  --vfs-cache-mode full \
+  --vfs-cache-max-size 4G \
+  --vfs-write-back 2s \
+  --dir-cache-time 30s \
+  --vfs-read-chunk-size 16M \
+  --timeout 30m
+ExecStopPost=-/usr/bin/fusermount3 -uz /mnt/wocloud-crypt
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

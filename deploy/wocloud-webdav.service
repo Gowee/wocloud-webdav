@@ -1,0 +1,29 @@
+[Unit]
+Description=WoCloud Local WebDAV Bridge
+After=network-online.target
+Wants=network-online.target wocloud-mount.service wocloud-mount-plain.service
+
+[Service]
+Type=simple
+User=wocloud
+Group=wocloud
+WorkingDirectory=/opt/wocloud-webdav
+Environment=PYTHONUNBUFFERED=1
+Environment=WOCLOUD_STATE_DIR=/var/lib/wocloud-webdav
+ExecStart=/opt/wocloud-webdav/.venv/bin/python /opt/wocloud-webdav/webdav_server.py
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/wocloud-webdav
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

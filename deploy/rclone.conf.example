@@ -1,0 +1,13 @@
+[wocloud-dav]
+type = webdav
+url = http://127.0.0.1:18080
+vendor = other
+
+[wocloud-crypt]
+type = crypt
+remote = wocloud-dav:/encrypted
+filename_encryption = standard
+filename_encoding = base32768
+directory_name_encryption = true
+password = <rclone obscure output>
+password2 = <rclone obscure output>
