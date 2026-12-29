@@ -60,6 +60,8 @@ class FakeWoCloudClient:
         return dict(item) if item else None
 
     async def create_dir(self, parent_id: str, name: str, space_type: str = "0") -> str:
+        if "ucCI_a".casefold() in name.casefold() or "uccirseh_n".casefold() in name.casefold():
+            raise WoCloudAPIError("CreateDirectory", "4444", "sensitive", 400)
         parent_id = str(parent_id)
         bucket = self.dirs.setdefault(parent_id, {})
         for existing in bucket:
@@ -99,6 +101,8 @@ class FakeWoCloudClient:
         self.rename_calls.append((str(item_id), new_name, is_dir))
         if new_name in self.fail_rename_to:
             raise WoCloudAPIError("RenameFileOrDirectory", "1009", "rejected", 400)
+        if "ucCI_a".casefold() in new_name.casefold() or "uccirseh_n".casefold() in new_name.casefold():
+            raise WoCloudAPIError("RenameFileOrDirectory", "4444", "sensitive", 400)
         found = self._find_by_id(item_id)
         if not found:
             raise WoCloudAPIError("RenameFileOrDirectory", "404", "missing", 404)
@@ -609,6 +613,60 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(req_hdr, hdr_lower)
             self.assertEqual(hdr_lower["accesstoken"], "tok_batch_1234567890")
             self.assertEqual(wocloud._map_code_to_http("4444"), 400)
+
+    async def test_4444_sensitive_name_transparent_bypass_and_unescape(self):
+        from webdav_server import decode_4444, encode_4444, unescape_dir
+
+        fake = FakeWoCloudClient()
+        with tempfile.TemporaryDirectory() as td:
+            dav = WoCloudWebDAV(
+                fake,  # type: ignore[arg-type]
+                tmp_dir=Path(td) / "tmp",
+                zero_path=Path(td) / "zero.json",
+                cache_ttl=60.0,
+            )
+            app = web.Application(client_max_size=0)
+            app.router.add_route("*", "/{tail:.*}", dav.dispatch)
+            async with TestServer(app) as srv, aiohttp.ClientSession() as sess:
+                base = str(srv.make_url("")).rstrip("/")
+                bad_dir = "ucCI_a_dir"
+                bad_file = "ucCIrsEH_N5iv-WDrhDBIQ"
+
+                # MKCOL bypassing 4444
+                async with sess.request("MKCOL", f"{base}/{bad_dir}") as r:
+                    self.assertEqual(r.status, 201)
+                remote_dir_names = list(fake.dirs["0"].keys())
+                self.assertEqual(len(remote_dir_names), 1)
+                self.assertTrue(remote_dir_names[0].startswith(".wc4a0."))
+                self.assertEqual(decode_4444(remote_dir_names[0]), bad_dir)
+
+                # PUT + overwrite + GET bypassing 4444
+                async with sess.put(f"{base}/{bad_dir}/{bad_file}", data=b"v1") as r:
+                    self.assertEqual(r.status, 201)
+                async with sess.put(f"{base}/{bad_dir}/{bad_file}", data=b"v2-updated") as r:
+                    self.assertEqual(r.status, 204)
+
+                # Force cache refresh to verify _build_mapping decodes _remote_name properly
+                dav.invalidate_dir("0")
+                dav.invalidate_dir(fake.dirs["0"][remote_dir_names[0]]["id"])
+                async with sess.request("PROPFIND", f"{base}/{bad_dir}", headers={"Depth": "1"}) as r:
+                    self.assertEqual(r.status, 207)
+                    txt = await r.text()
+                    self.assertIn(bad_file, txt)
+                    self.assertNotIn(".wc4a", txt)
+
+                # Non-ASCII/spaces roundtrip (Mode B) & offline --unescape-dir helper
+                cjk = "测试 敏感_名.txt"
+                esc_cjk = encode_4444(cjk, 0)
+                self.assertIsNotNone(esc_cjk)
+                self.assertTrue(esc_cjk.startswith(".wc4b0."))
+                self.assertEqual(decode_4444(esc_cjk), cjk)
+
+                off_dir = Path(td) / "offline" / remote_dir_names[0]
+                off_dir.mkdir(parents=True)
+                (off_dir / esc_cjk).write_bytes(b"ok")
+                self.assertEqual(unescape_dir(Path(td) / "offline"), 2)
+                self.assertTrue((Path(td) / "offline" / bad_dir / cjk).is_file())
 
 
 if __name__ == "__main__":
