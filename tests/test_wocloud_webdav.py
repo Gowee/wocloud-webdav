@@ -584,6 +584,32 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved["access_token"], "new_token_87654321")
             self.assertEqual(saved["refresh_token"], "new_refresh_654321")
 
+    async def test_batch_create_task_sends_required_pc_headers(self):
+        with tempfile.TemporaryDirectory() as td:
+            session_path = Path(td) / "session.json"
+            session_path.write_text(json.dumps({"access_token": "tok_batch_1234567890"}))
+            seen_raw: list[tuple[bytes, bytes]] = []
+
+            async def handle_batch(request: web.Request) -> web.Response:
+                seen_raw.extend(request.raw_headers)
+                return web.json_response({"meta": {"code": "200"}})
+
+            app = web.Application()
+            app.router.add_post("/wohome/pass/file/batch/createTask", handle_batch)
+            async with TestServer(app) as srv:
+                client = WoCloudClient(session_path=session_path)
+                try:
+                    with mock.patch.object(wocloud, "BASE_API", str(srv.make_url("")).rstrip("/")):
+                        await client.delete_items(file_ids=["42"])
+                finally:
+                    await client.close()
+
+            hdr_lower = {k.decode().lower(): v.decode() for k, v in seen_raw}
+            for req_hdr in ("platform", "pc-os", "pc-version", "client-id", "x-yp-client-id", "accesstoken", "x-yp-access-token"):
+                self.assertIn(req_hdr, hdr_lower)
+            self.assertEqual(hdr_lower["accesstoken"], "tok_batch_1234567890")
+            self.assertEqual(wocloud._map_code_to_http("4444"), 400)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,8 +66,8 @@ def _map_code_to_http(code: str) -> int:
         return 507  # Insufficient Storage
     if code == "130012":
         return 409  # Name conflict / already exists
-    if code == "1009":
-        return 400  # Invalid name / length rejected
+    if code in ("1009", "4444"):
+        return 400  # Invalid name / length / sensitive-word rejected
     return 502
 
 
@@ -236,10 +236,18 @@ class WoCloudClient:
         h = {
             "User-Agent": f"WoCloudPC/{PC_VERSION} ({PC_OS})",
             "Accept": "application/json, text/plain, */*",
+            "platform": "4",
+            "pc-os": PC_OS,
+            "pc-version": PC_VERSION,
+            "Client-Id": CLIENT_ID,
+            "X-YP-Client-Id": CLIENT_ID,
             "X-YP-App-Version": PC_VERSION,
             "X-YP-Client-OS": PC_OS,
         }
         if tok:
+            h["accessToken"] = tok
+            h["accesstoken"] = tok
+            h["Access-Token"] = tok
             h["X-YP-Access-Token"] = tok
         return h
 

@@ -886,8 +886,8 @@ class WoCloudWebDAV:
                         if orphan is not None:
                             try:
                                 await self.client.delete_items(file_ids=[str(orphan["id"])])
-                            except Exception:
-                                log.warning("Failed to clean up remote temp %s", tmp_remote)
+                            except Exception as del_err:
+                                log.warning("Failed to clean up remote temp %s: %s", tmp_remote, del_err)
                     raise
         finally:
             self._active_tmps.discard(tmp_path)

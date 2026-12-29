@@ -11,8 +11,9 @@ Guidelines and non-obvious protocol/deployment invariants for working on `woclou
 ## Critical Invariants (Do Not Break)
 
 1. **Single instance per `session.json`**: `AppRefreshToken` rotates `refresh_token`. Never run multiple `wocloud-webdav` processes sharing the same account/session. Always snapshot `token` before `await` and pass `failed_token` to `refresh_access_token()`.
-2. **100-character name limit & character restrictions**: WoCloud silently truncates directory names > 100 characters and rejects certain non-CJK symbol-block Unicode characters (e.g. from `base32768`) with `RSP_CODE 1009`. WoCloud is case-preserving, case-insensitive (`130012` on case collision).
+2. **100-character name limit & character/censor restrictions**: WoCloud silently truncates directory names > 100 characters, rejects certain non-CJK symbol-block Unicode characters (e.g. from `base32768`) with `RSP_CODE 1009`, and occasionally rejects arbitrary strings matching server-side sensitive-word filters with `RSP_CODE 4444` (which can even happen to deterministic `base64` crypt filenames). WoCloud is case-preserving, case-insensitive (`130012` on case collision).
    - Keep remote temp names short and fixed-length (`.wctmp-<12hex>`, `.wcmv-<12hex>`, `.wcbak-<12hex>`), and filter them out of `PROPFIND`.
+   - Keep PC REST headers (`platform`, `pc-os`, `pc-version`, `Client-Id`, `X-YP-Client-Id`, `accessToken`, `accesstoken`, `Access-Token`, `X-YP-Access-Token`) in `_base_headers()` — `/wohome/pass/file/batch/createTask` rejects requests with bare HTTP 400 when omitted.
    - Recommend `filename_encoding = base64` for `rclone crypt` (safe up to 63 UTF-8 plaintext bytes, or 39 bytes behind `chunker` temp files).
 3. **Timestamps are `YYYYMMDDHHMMSS` (UTC+8)**: `QueryAllFiles` returns 14-digit strings, not Unix epoch timestamps. Convert to UTC before `email.utils.format_datetime(..., usegmt=True)`.
 4. **0-byte file limitation**: WoCloud `upload2C` rejects 0-byte uploads (`"文件大小为0"`). `webdav_server.py` tracks 0-byte files in `zero_files.json` under `WOCLOUD_STATE_DIR` and must propagate write errors rather than faking success.
