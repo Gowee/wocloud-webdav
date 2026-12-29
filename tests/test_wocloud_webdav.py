@@ -77,21 +77,37 @@ class FakeWoCloudClient:
         data = local_path.read_bytes()
         directory_id = str(directory_id)
         bucket = self.dirs.setdefault(directory_id, {})
+        existing_key = None
         for existing in bucket:
             if existing.casefold() == name.casefold():
-                raise WoCloudAPIError("upload2C", "130012", "exists", 409)
-        nid = self._alloc_id()
-        item = {
-            "id": nid,
-            "fid": f"fid-{nid}",
-            "name": name,
-            "size": len(data),
-            "type": 1,
-            "modifyTime": "20261229120000",
-            "createTime": "20261229120000",
-        }
-        bucket[name] = item
-        self.contents[f"fid-{nid}"] = data
+                existing_key = existing
+                break
+        if existing_key is not None:
+            # Real upload2C versions/overwrites existing files in place and bypasses 4444
+            item = bucket[existing_key]
+            nid = self._alloc_id()
+            old_fid = item["fid"]
+            new_fid = f"fid-{nid}"
+            item["fid"] = new_fid
+            item["size"] = len(data)
+            item["modifyTime"] = "20261229120001"
+            item["fileVersion"] = str(int(item.get("fileVersion", "1")) + 1)
+            self.contents.pop(old_fid, None)
+            self.contents[new_fid] = data
+        else:
+            nid = self._alloc_id()
+            item = {
+                "id": nid,
+                "fid": f"fid-{nid}",
+                "name": name,
+                "size": len(data),
+                "type": 1,
+                "fileVersion": "1",
+                "modifyTime": "20261229120000",
+                "createTime": "20261229120000",
+            }
+            bucket[name] = item
+            self.contents[f"fid-{nid}"] = data
         res = {"code": "0000"}
         if self.return_upload_item:
             res["_item"] = dict(item)
@@ -614,9 +630,7 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(hdr_lower["accesstoken"], "tok_batch_1234567890")
             self.assertEqual(wocloud._map_code_to_http("4444"), 400)
 
-    async def test_4444_sensitive_name_transparent_bypass_and_unescape(self):
-        from webdav_server import decode_4444, encode_4444, unescape_dir
-
+    async def test_4444_sensitive_name_direct_upload2c_fallback(self):
         fake = FakeWoCloudClient()
         with tempfile.TemporaryDirectory() as td:
             dav = WoCloudWebDAV(
@@ -629,44 +643,44 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
             app.router.add_route("*", "/{tail:.*}", dav.dispatch)
             async with TestServer(app) as srv, aiohttp.ClientSession() as sess:
                 base = str(srv.make_url("")).rstrip("/")
-                bad_dir = "ucCI_a_dir"
                 bad_file = "ucCIrsEH_N5iv-WDrhDBIQ"
 
-                # MKCOL bypassing 4444
-                async with sess.request("MKCOL", f"{base}/{bad_dir}") as r:
-                    self.assertEqual(r.status, 201)
-                remote_dir_names = list(fake.dirs["0"].keys())
-                self.assertEqual(len(remote_dir_names), 1)
-                self.assertTrue(remote_dir_names[0].startswith(".wc4a0."))
-                self.assertEqual(decode_4444(remote_dir_names[0]), bad_dir)
+                # MKCOL with a 4444 name still fails cleanly (no upload2C equivalent for dirs)
+                async with sess.request("MKCOL", f"{base}/ucCI_a_dir") as r:
+                    self.assertEqual(r.status, 400)
 
-                # PUT + overwrite + GET bypassing 4444
-                async with sess.put(f"{base}/{bad_dir}/{bad_file}", data=b"v1") as r:
+                # PUT creates natively via direct upload2C fallback (stored under exact filename)
+                async with sess.put(f"{base}/{bad_file}", data=b"v1-direct") as r:
                     self.assertEqual(r.status, 201)
-                async with sess.put(f"{base}/{bad_dir}/{bad_file}", data=b"v2-updated") as r:
+                self.assertIn(bad_file, fake.dirs["0"])
+                self.assertEqual(len(fake.dirs["0"]), 1)
+                self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v1-direct")
+                async with sess.head(f"{base}/{bad_file}") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers["Content-Length"], "9")
+
+                # Overwrite PUT keeps .wcbak-* safe during fallback, cleans it up after direct upload2C, leaves zero tmps
+                async with sess.put(f"{base}/{bad_file}", data=b"v2-updated") as r:
                     self.assertEqual(r.status, 204)
+                self.assertEqual(list(fake.dirs["0"].keys()), [bad_file])
+                self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v2-updated")
+                async with sess.head(f"{base}/{bad_file}") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertEqual(r.headers["Content-Length"], "10")
 
-                # Force cache refresh to verify _build_mapping decodes _remote_name properly
+                # Cache invalidation + PROPFIND lists exact native name
                 dav.invalidate_dir("0")
-                dav.invalidate_dir(fake.dirs["0"][remote_dir_names[0]]["id"])
-                async with sess.request("PROPFIND", f"{base}/{bad_dir}", headers={"Depth": "1"}) as r:
+                async with sess.request("PROPFIND", f"{base}/", headers={"Depth": "1"}) as r:
                     self.assertEqual(r.status, 207)
                     txt = await r.text()
                     self.assertIn(bad_file, txt)
-                    self.assertNotIn(".wc4a", txt)
 
-                # Non-ASCII/spaces roundtrip (Mode B) & offline --unescape-dir helper
-                cjk = "测试 敏感_名.txt"
-                esc_cjk = encode_4444(cjk, 0)
-                self.assertIsNotNone(esc_cjk)
-                self.assertTrue(esc_cjk.startswith(".wc4b0."))
-                self.assertEqual(decode_4444(esc_cjk), cjk)
-
-                off_dir = Path(td) / "offline" / remote_dir_names[0]
-                off_dir.mkdir(parents=True)
-                (off_dir / esc_cjk).write_bytes(b"ok")
-                self.assertEqual(unescape_dir(Path(td) / "offline"), 2)
-                self.assertTrue((Path(td) / "offline" / bad_dir / cjk).is_file())
+                # Zero-byte overwrite followed by non-zero overwrite on 4444 name
+                async with sess.put(f"{base}/{bad_file}", data=b"") as r:
+                    self.assertEqual(r.status, 204)
+                async with sess.put(f"{base}/{bad_file}", data=b"v3-after-zero") as r:
+                    self.assertEqual(r.status, 204)
+                self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v3-after-zero")
 
 
 if __name__ == "__main__":

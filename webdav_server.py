@@ -1,5 +1,4 @@
 import asyncio
-import base64
 from collections import OrderedDict
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -34,10 +33,6 @@ DAV_NS = "DAV:"
 ET.register_namespace("D", DAV_NS)
 ROOT_MTIME_MS = 1700000000000
 TEMP_PREFIXES = (".wctmp-", ".wcmv-", ".wcbak-")
-ESC_PREFIX_A = ".wc4a"
-ESC_PREFIX_B = ".wc4b"
-_ESC_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-"
-_ESC_IDX = {ch: i for i, ch in enumerate(_ESC_ALPHABET)}
 MAX_CACHED_DIRS = 2048
 MAX_DL_CACHE = 4096
 MAX_NAME_LEN = 100
@@ -45,55 +40,6 @@ MAX_NAME_LEN = 100
 
 def is_internal_temp(name: str) -> bool:
     return name.startswith(TEMP_PREFIXES)
-
-
-def is_escaped_4444(name: str) -> bool:
-    return decode_4444(name) is not None
-
-
-def encode_4444(name: str, attempt: int) -> Optional[str]:
-    """Encode a name blocked by WoCloud's 4444 sensitive-word filter into a reversible <=100-char alias."""
-    k = attempt % 10
-    if name and all(ch in _ESC_IDX for ch in name):
-        if 7 + len(name) > MAX_NAME_LEN:
-            return None
-        out = [
-            _ESC_ALPHABET[(_ESC_IDX[ch] + 13 * (pos + 1) + 7 * (k + 1)) % 64]
-            for pos, ch in enumerate(reversed(name))
-        ]
-        return f"{ESC_PREFIX_A}{k}.{''.join(out)}"
-    raw = name.encode("utf-8")
-    mask = (0x5A + k * 29) & 0xFF
-    xored = bytes(b ^ mask for b in raw)
-    b64 = base64.urlsafe_b64encode(xored).decode("ascii").rstrip("=")
-    if 7 + len(b64) > MAX_NAME_LEN:
-        return None
-    return f"{ESC_PREFIX_B}{k}.{b64}"
-
-
-def decode_4444(remote_name: str) -> Optional[str]:
-    """Decode an escaped .wc4a<k>./.wc4b<k>. remote name back to its logical filename."""
-    if len(remote_name) <= 7 or not remote_name[5].isdigit() or remote_name[6] != ".":
-        return None
-    k = int(remote_name[5])
-    body = remote_name[7:]
-    if remote_name.startswith(ESC_PREFIX_A):
-        if not all(ch in _ESC_IDX for ch in body):
-            return None
-        chars = [
-            _ESC_ALPHABET[(_ESC_IDX[ch] - 13 * (pos + 1) - 7 * (k + 1)) % 64]
-            for pos, ch in enumerate(body)
-        ]
-        return "".join(reversed(chars))
-    if remote_name.startswith(ESC_PREFIX_B):
-        try:
-            padded = body + ("=" * (-len(body) % 4))
-            raw = base64.urlsafe_b64decode(padded.encode("ascii"))
-            mask = (0x5A + k * 29) & 0xFF
-            return bytes(b ^ mask for b in raw).decode("utf-8")
-        except Exception:
-            return None
-    return None
 
 
 def validate_remote_name(name: str) -> None:
@@ -423,30 +369,6 @@ class WoCloudWebDAV:
             await asyncio.sleep(0.5)
             await self.client.rename_item(item_id, new_name, is_dir=is_dir)
 
-    async def _rename_target_with_4444(
-        self, item_id: str, logical_name: str, is_dir: bool
-    ) -> Optional[str]:
-        """Rename to `logical_name`, transparently falling back to encode_4444 on code 4444."""
-        try:
-            await self._rename_with_retry(item_id, logical_name, is_dir=is_dir)
-            return None
-        except WoCloudAPIError as first_err:
-            if first_err.code != "4444":
-                raise
-            for attempt in range(10):
-                cand = encode_4444(logical_name, attempt)
-                if cand is None:
-                    raise
-                try:
-                    await self._rename_with_retry(item_id, cand, is_dir=is_dir)
-                    log.info("Bypassed WoCloud 4444 sensitive-word check via %s for %r", cand, logical_name)
-                    return cand
-                except WoCloudAPIError as next_err:
-                    if next_err.code == "4444":
-                        continue
-                    raise
-            raise first_err
-
     def _zero_item(self, parent_id: str, name: str, ts_ms: int) -> dict[str, Any]:
         return {
             "id": f"zero:{parent_id}:{name}",
@@ -462,28 +384,19 @@ class WoCloudWebDAV:
     def _build_mapping(self, dir_id: str, res: dict[str, Any]) -> dict[str, dict[str, Any]]:
         mapping: dict[str, dict[str, Any]] = {}
         for d in res.get("dirs", []):
-            raw_name = d["name"]
-            if is_internal_temp(raw_name):
+            name = d["name"]
+            if is_internal_temp(name):
                 continue
-            logical_name = decode_4444(raw_name) or raw_name
             d_copy = dict(d)
             d_copy["type"] = 0
-            if logical_name != raw_name:
-                d_copy["_remote_name"] = raw_name
-                d_copy["name"] = logical_name
-            mapping[logical_name] = d_copy
+            mapping[name] = d_copy
         for item in res.get("files", []):
-            raw_name = item["name"]
-            if is_internal_temp(raw_name):
+            name = item["name"]
+            if is_internal_temp(name):
                 continue
-            logical_name = decode_4444(raw_name) or raw_name
-            item_copy = dict(item)
-            if logical_name != raw_name:
-                item_copy["_remote_name"] = raw_name
-                item_copy["name"] = logical_name
-            if logical_name in mapping and mapping[logical_name].get("type") != item_copy.get("type"):
-                log.warning("Name collision in dir %s: %s", dir_id, logical_name)
-            mapping[logical_name] = item_copy
+            if name in mapping and mapping[name].get("type") != item.get("type"):
+                log.warning("Name collision in dir %s: %s", dir_id, name)
+            mapping[name] = item
         remote_folded = {k.casefold() for k in mapping}
         for name, ts_ms in list(self._zero_by_parent.get(dir_id, {}).items()):
             if name not in mapping and name.casefold() not in remote_folded:
@@ -769,7 +682,7 @@ class WoCloudWebDAV:
             return web.Response(status=405)
         name = parts[-1]
         validate_remote_name(name)
-        if is_internal_temp(name) or is_escaped_4444(name):
+        if is_internal_temp(name):
             return web.Response(status=403)
         parent_id = await self._resolve_parent_locked(parts)
         if parent_id is None:
@@ -778,43 +691,18 @@ class WoCloudWebDAV:
             children = await self._get_children_locked(parent_id, bypass_cache=False)
             if self._find_conflict(children, name) is not None:
                 return web.Response(status=405)
-            remote_name: Optional[str] = None
             try:
                 new_id = await self.client.create_dir(parent_id, name)
             except WoCloudAPIError as e:
-                if e.code == "4444":
-                    new_id = ""
-                    for attempt in range(10):
-                        cand = encode_4444(name, attempt)
-                        if cand is None:
-                            raise
-                        try:
-                            new_id = await self.client.create_dir(parent_id, cand)
-                            remote_name = cand
-                            log.info("Bypassed WoCloud 4444 dir check via %s for %r", cand, name)
-                            break
-                        except WoCloudAPIError as e2:
-                            if e2.code == "4444":
-                                continue
-                            if e2.code == "130012":
-                                children = await self._get_children_locked(parent_id, bypass_cache=True)
-                                if self._find_conflict(children, name) is not None:
-                                    return web.Response(status=405)
-                            raise
-                    if not new_id:
-                        raise
-                elif e.code == "130012":
+                if e.code == "130012":
                     children = await self._get_children_locked(parent_id, bypass_cache=True)
                     if self._find_conflict(children, name) is not None:
                         return web.Response(status=405)
-                    raise
-                else:
-                    raise
+                raise
             ts = now_utc8_str()
-            entry: dict[str, Any] = {"id": new_id, "name": name, "type": 0, "size": 0, "modifyTime": ts, "createTime": ts}
-            if remote_name is not None:
-                entry["_remote_name"] = remote_name
-            self._cache_upsert_locked(parent_id, name, entry)
+            self._cache_upsert_locked(
+                parent_id, name, {"id": new_id, "name": name, "type": 0, "size": 0, "modifyTime": ts, "createTime": ts}
+            )
         return web.Response(status=201)
 
     async def _find_uploaded_tmp(
@@ -835,27 +723,36 @@ class WoCloudWebDAV:
             raise RuntimeError("Uploaded temp file not found in listing")
         return found, children
 
+    class _DirectUpload4444(Exception):
+        def __init__(self, bak_id: Optional[str] = None, bak_name: Optional[str] = None):
+            super().__init__("4444")
+            self.bak_id = bak_id
+            self.bak_name = bak_name
+
     async def _atomic_replace_file_locked(
         self,
         parent_id: str,
         tmp_item: dict[str, Any],
         name: str,
         cur: Optional[dict[str, Any]],
-    ) -> Optional[str]:
+    ) -> None:
         """Replace `cur` with `tmp_item` without deleting `cur` prior to committing `tmp_item`."""
         tmp_id = str(tmp_item["id"])
         if cur is not None and not cur.get("_zero"):
             cur_id = str(cur["id"])
-            cur_remote = str(cur.get("_remote_name") or cur.get("name") or name)
+            cur_name = str(cur.get("name") or name)
             bak_name = f".wcbak-{uuid.uuid4().hex[:12]}"
             await self._rename_with_retry(cur_id, bak_name, is_dir=False)
             try:
-                remote_name = await self._rename_target_with_4444(tmp_id, name, is_dir=False)
-            except Exception:
+                await self._rename_with_retry(tmp_id, name, is_dir=False)
+            except Exception as err:
+                if isinstance(err, WoCloudAPIError) and err.code == "4444":
+                    # Renaming .wcbak-* back to cur_name would also hit 4444; keep .wcbak-* until upload2C commits.
+                    raise self._DirectUpload4444(bak_id=cur_id, bak_name=bak_name) from err
                 try:
-                    await self._rename_with_retry(cur_id, cur_remote, is_dir=False)
+                    await self._rename_with_retry(cur_id, cur_name, is_dir=False)
                 except Exception:
-                    log.error("Failed to roll back backup %s -> %s", bak_name, cur_remote)
+                    log.error("Failed to roll back backup %s -> %s", bak_name, cur_name)
                 raise
             try:
                 await self.client.delete_items(file_ids=[cur_id])
@@ -863,8 +760,41 @@ class WoCloudWebDAV:
                 log.warning("New file %s committed, but failed to delete old %s: %s", name, bak_name, e)
             if cur.get("fid"):
                 self._dl_cache.pop(str(cur["fid"]), None)
-            return remote_name
-        return await self._rename_target_with_4444(tmp_id, name, is_dir=False)
+            return
+        try:
+            await self._rename_with_retry(tmp_id, name, is_dir=False)
+        except WoCloudAPIError as err:
+            if err.code == "4444":
+                raise self._DirectUpload4444() from err
+            raise
+
+    def _finalize_committed_file_locked(
+        self,
+        parent_id: str,
+        item: dict[str, Any],
+        target_name: str,
+        total: int,
+        prev: Optional[dict[str, Any]],
+    ) -> None:
+        if prev is not None and prev.get("name") and prev["name"] != target_name:
+            self._cache_remove_locked(parent_id, str(prev["name"]))
+        zero_to_pop: Optional[str] = None
+        if prev is not None and prev.get("_zero"):
+            zero_to_pop = str(prev["name"])
+        elif self._has_zero(parent_id, target_name):
+            zero_to_pop = target_name
+        if zero_to_pop is not None:
+            try:
+                self._pop_zero(parent_id, zero_to_pop)
+            except Exception as e:
+                log.warning("File %s committed, but failed to prune zero marker %s: %s", target_name, zero_to_pop, e)
+        committed = dict(item)
+        committed["name"] = target_name
+        committed["size"] = total
+        committed["type"] = 1
+        committed.setdefault("modifyTime", now_utc8_str())
+        committed.setdefault("createTime", committed["modifyTime"])
+        self._cache_upsert_locked(parent_id, target_name, committed)
 
     async def handle_put(self, request: web.Request) -> web.Response:
         if "Content-Range" in request.headers:
@@ -874,7 +804,7 @@ class WoCloudWebDAV:
             return web.Response(status=405)
         name = parts[-1]
         validate_remote_name(name)
-        if is_internal_temp(name) or is_escaped_4444(name):
+        if is_internal_temp(name):
             return web.Response(status=403)
         parent_id, pre_existing = await self.resolve(parts)
         if parent_id is None:
@@ -902,16 +832,15 @@ class WoCloudWebDAV:
                         # Keep existing remote file via .wcbak-* until zero marker is durably saved
                         cur_id = str(cur["id"])
                         cur_name = str(cur.get("name") or name)
-                        cur_remote = str(cur.get("_remote_name") or cur_name)
                         bak_name = f".wcbak-{uuid.uuid4().hex[:12]}"
                         await self._rename_with_retry(cur_id, bak_name, is_dir=False)
                         try:
                             self._set_zero(parent_id, name, ts_ms)
                         except Exception:
                             try:
-                                await self._rename_with_retry(cur_id, cur_remote, is_dir=False)
+                                await self._rename_with_retry(cur_id, cur_name, is_dir=False)
                             except Exception:
-                                log.error("Failed to roll back backup %s -> %s", bak_name, cur_remote)
+                                log.error("Failed to roll back backup %s -> %s", bak_name, cur_name)
                             raise
                         try:
                             await self.client.delete_items(file_ids=[cur_id])
@@ -935,6 +864,10 @@ class WoCloudWebDAV:
             tmp_remote = f".wctmp-{uuid.uuid4().hex[:12]}"
             upload_res = await self.client.upload_file(tmp_path, parent_id, remote_name=tmp_remote)
 
+            need_direct_upload = False
+            fallback_bak_id: Optional[str] = None
+            fallback_bak_name: Optional[str] = None
+            pre_cur: Optional[dict[str, Any]] = None
             async with self._get_dir_lock(parent_id):
                 tmp_item: Optional[dict[str, Any]] = None
                 committed_ok = False
@@ -948,11 +881,16 @@ class WoCloudWebDAV:
                     cur = self._find_conflict(children, name)
                     if cur is not None and cur.get("type") == 0:
                         await self.client.delete_items(file_ids=[str(tmp_item["id"])])
+                        committed_ok = True
                         return web.Response(status=409)
 
-                    remote_name: Optional[str] = None
                     try:
-                        remote_name = await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                        await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                    except self._DirectUpload4444 as fb:
+                        need_direct_upload = True
+                        fallback_bak_id = fb.bak_id
+                        fallback_bak_name = fb.bak_name
+                        pre_cur = cur
                     except WoCloudAPIError as e:
                         if e.code == "130012" and (cur is None or cur.get("_zero")):
                             # Stale cache missed an external file; refresh and re-try atomic swap
@@ -960,37 +898,28 @@ class WoCloudWebDAV:
                             cur = self._find_conflict(children, name)
                             if cur is not None and cur.get("type") == 0:
                                 await self.client.delete_items(file_ids=[str(tmp_item["id"])])
+                                committed_ok = True
                                 return web.Response(status=409)
-                            remote_name = await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                            try:
+                                await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                            except self._DirectUpload4444 as fb2:
+                                need_direct_upload = True
+                                fallback_bak_id = fb2.bak_id
+                                fallback_bak_name = fb2.bak_name
+                                pre_cur = cur
                         else:
                             raise
-                    committed_ok = True
 
-                    if cur is not None and cur.get("name") and cur["name"] != name:
-                        self._cache_remove_locked(parent_id, str(cur["name"]))
-                    zero_to_pop: Optional[str] = None
-                    if cur is not None and cur.get("_zero"):
-                        zero_to_pop = str(cur["name"])
-                    elif self._has_zero(parent_id, name):
-                        zero_to_pop = name
-                    if zero_to_pop is not None:
+                    if need_direct_upload:
                         try:
-                            self._pop_zero(parent_id, zero_to_pop)
-                        except Exception as e:
-                            log.warning("File %s committed, but failed to prune zero marker %s: %s", name, zero_to_pop, e)
-
-                    committed = dict(tmp_item)
-                    committed["name"] = name
-                    if remote_name is not None:
-                        committed["_remote_name"] = remote_name
+                            await self.client.delete_items(file_ids=[str(tmp_item["id"])])
+                        except Exception as del_err:
+                            log.warning("Failed to clean up remote temp %s before 4444 fallback: %s", tmp_remote, del_err)
+                        committed_ok = True
                     else:
-                        committed.pop("_remote_name", None)
-                    committed["size"] = total
-                    committed["type"] = 1
-                    committed.setdefault("modifyTime", now_utc8_str())
-                    committed.setdefault("createTime", committed["modifyTime"])
-                    self._cache_upsert_locked(parent_id, name, committed)
-                    return web.Response(status=201 if cur is None else 204)
+                        committed_ok = True
+                        self._finalize_committed_file_locked(parent_id, tmp_item, name, total, cur)
+                        return web.Response(status=201 if cur is None else 204)
                 except Exception:
                     if not committed_ok:
                         orphan = tmp_item
@@ -1005,6 +934,41 @@ class WoCloudWebDAV:
                             except Exception as del_err:
                                 log.warning("Failed to clean up remote temp %s: %s", tmp_remote, del_err)
                     raise
+
+            # RenameFileOrDirectory blocked the name (4444); upload2C bypasses the filter and versions in place.
+            log.info("Rename hit WoCloud 4444 for %r; falling back to direct upload2C", name)
+            try:
+                direct_res = await self.client.upload_file(tmp_path, parent_id, remote_name=name)
+            except Exception:
+                if fallback_bak_id is not None:
+                    self.invalidate_dir(parent_id)
+                raise
+            async with self._get_dir_lock(parent_id):
+                found = direct_res.get("_item")
+                if found is None and (pre_cur is None or pre_cur.get("_zero") or fallback_bak_id is not None):
+                    found = await self.client.find_recent_item(parent_id, name)
+                if found is None:
+                    children = await self._get_children_locked(parent_id, bypass_cache=True)
+                    found = self._find_conflict(children, name)
+                if found is None:
+                    raise RuntimeError("Direct upload2C fallback succeeded, but uploaded file not found in listing")
+                if fallback_bak_id is not None:
+                    try:
+                        await self.client.delete_items(file_ids=[fallback_bak_id])
+                    except Exception as del_err:
+                        log.warning(
+                            "Direct upload %s committed, but failed to delete old %s: %s",
+                            name,
+                            fallback_bak_name,
+                            del_err,
+                        )
+                if pre_cur is not None and pre_cur.get("fid"):
+                    self._dl_cache.pop(str(pre_cur["fid"]), None)
+                actual_name = str(found.get("name") or name)
+                if pre_cur is None and self._has_zero(parent_id, name) and actual_name != name:
+                    self._pop_zero(parent_id, name)
+                self._finalize_committed_file_locked(parent_id, found, actual_name, total, pre_cur)
+                return web.Response(status=201 if pre_cur is None else 204)
         finally:
             self._active_tmps.discard(tmp_path)
             tmp_path.unlink(missing_ok=True)
@@ -1056,7 +1020,7 @@ class WoCloudWebDAV:
         src_name = src_parts[-1]
         dst_name = dst_parts[-1]
         validate_remote_name(dst_name)
-        if is_internal_temp(src_name) or is_internal_temp(dst_name) or is_escaped_4444(dst_name):
+        if is_internal_temp(src_name) or is_internal_temp(dst_name):
             return web.Response(status=403)
 
         src_folded = [p.casefold() for p in src_parts]
@@ -1132,22 +1096,11 @@ class WoCloudWebDAV:
                     moved_item = self._zero_item(dst_parent_id, dst_name, ts)
                 else:
                     item_id = str(src_item["id"])
-                    src_remote = str(src_item.get("_remote_name") or src_name)
-                    new_remote: Optional[str] = src_item.get("_remote_name")
                     if src_parent_id != dst_parent_id:
                         renamed_to_tmp = False
                         moved_to_dst = False
                         dst_src_conflict = self._find_conflict(dst_children, src_name) if src_name != dst_name else None
-                        remote_conflict = (
-                            any(
-                                str(v.get("_remote_name") or v.get("name")).casefold() == src_remote.casefold()
-                                and v is not bak_item
-                                for v in dst_children.values()
-                            )
-                            if src_remote != src_name
-                            else False
-                        )
-                        if (dst_src_conflict is not None and dst_src_conflict is not bak_item) or remote_conflict:
+                        if dst_src_conflict is not None and dst_src_conflict is not bak_item:
                             tmp_name = f".wcmv-{uuid.uuid4().hex[:12]}"
                             await self.client.rename_item(item_id, tmp_name, is_dir=is_dir)
                             renamed_to_tmp = True
@@ -1159,7 +1112,7 @@ class WoCloudWebDAV:
                             )
                             moved_to_dst = True
                             if src_name != dst_name:
-                                new_remote = await self._rename_target_with_4444(item_id, dst_name, is_dir=is_dir)
+                                await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
                         except Exception as e:
                             if isinstance(e, WoCloudAPIError) and e.code == "130012":
                                 self.invalidate_dir(dst_parent_id)
@@ -1177,13 +1130,13 @@ class WoCloudWebDAV:
                                     log.warning("Failed to roll back move for %s", item_id)
                             if renamed_to_tmp and move_rolled_back:
                                 try:
-                                    await self.client.rename_item(item_id, src_remote, is_dir=is_dir)
+                                    await self.client.rename_item(item_id, src_name, is_dir=is_dir)
                                 except Exception:
                                     log.warning("Failed to roll back temp rename for %s", item_id)
                             raise
                     elif src_name != dst_name:
                         try:
-                            new_remote = await self._rename_target_with_4444(item_id, dst_name, is_dir=is_dir)
+                            await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
                         except WoCloudAPIError as e:
                             if e.code == "130012":
                                 self.invalidate_dir(dst_parent_id)
@@ -1191,13 +1144,9 @@ class WoCloudWebDAV:
 
                     moved_item = dict(src_item)
                     moved_item["name"] = dst_name
-                    if new_remote is not None:
-                        moved_item["_remote_name"] = new_remote
-                    else:
-                        moved_item.pop("_remote_name", None)
             except Exception:
                 if bak_item is not None and bak_name is not None:
-                    bak_restore = str(bak_item.get("_remote_name") or bak_item.get("name") or dst_name)
+                    bak_restore = str(bak_item.get("name") or dst_name)
                     try:
                         await self._rename_with_retry(str(bak_item["id"]), bak_restore, is_dir=bak_is_dir)
                     except Exception:
@@ -1286,26 +1235,5 @@ async def main() -> None:
     await runner.cleanup()
 
 
-def unescape_dir(root_dir: Path) -> int:
-    """Restore any offline .wc4a* / .wc4b* files/directories back to their decoded names."""
-    count = 0
-    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=False):
-        base = Path(dirpath)
-        for name in filenames + dirnames:
-            decoded = decode_4444(name)
-            if decoded is not None:
-                src = base / name
-                dst = base / decoded
-                if dst.exists():
-                    raise FileExistsError(f"Cannot unescape {src} -> {dst}: destination already exists")
-                src.rename(dst)
-                count += 1
-    return count
-
-
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--unescape-dir":
-        restored = unescape_dir(Path(sys.argv[2]))
-        print(f"Restored {restored} escaped entry(s).")
-    else:
-        asyncio.run(main())
+    asyncio.run(main())

@@ -17,7 +17,7 @@ Compared to the Web SPA (`pan.wo.cn`), the PC desktop client protocol provides:
 - **Correct timestamps**: parses WoCloud's `YYYYMMDDHHMMSS` (UTC+8) timestamps into RFC 1123 GMT dates.
 - **Streamed `GET`/`HEAD` proxy**: forwards `Range` requests with `Accept-Encoding: identity` to avoid CDN compression/offset mismatches.
 - **Dual-view ready**: mount `wocloud-dav:` (plain) and `wocloud-crypt:` (encrypted subfolder) simultaneously against one WebDAV instance.
-- **Automatic `4444` sensitive-word bypass**: when WoCloud's filename censor (`RSP_CODE 4444`) rejects a name (including random `base64` crypt filenames), `webdav_server.py` transparently falls back to a reversible `.wc4a<k>.`/`.wc4b<k>.` remote alias (restorable offline via `python3 webdav_server.py --unescape-dir <DIR>` before running `rclone copy --crypt-remote`).
+- **Automatic `4444` sensitive-word bypass**: WoCloud's `RenameFileOrDirectory` censor filter (`RSP_CODE 4444`) can falsely reject arbitrary filenames (including random `base64` crypt names), whereas `upload2C` skips that check and natively versions conflicts in place. On `4444`, `PUT` automatically falls back to direct `upload2C` with the target filename—zero custom prefixes, preserving full native offline `rclone copy --crypt-remote` compatibility.
 
 ## Quick Start
 
