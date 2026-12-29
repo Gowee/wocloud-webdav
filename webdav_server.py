@@ -1,7 +1,9 @@
 import asyncio
+from collections import OrderedDict
 import contextlib
 from datetime import datetime, timedelta, timezone
 import email.utils
+import hashlib
 import json
 import logging
 import mimetypes
@@ -19,7 +21,7 @@ from typing import Any, Optional
 import aiohttp
 from aiohttp import web
 
-from wocloud import WoCloudClient
+from wocloud import WoCloudAPIError, WoCloudClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -30,6 +32,23 @@ log = logging.getLogger("wocloud-webdav")
 DAV_NS = "DAV:"
 ET.register_namespace("D", DAV_NS)
 ROOT_MTIME_MS = 1700000000000
+TEMP_PREFIXES = (".wctmp-", ".wcmv-", ".wcbak-")
+MAX_CACHED_DIRS = 2048
+MAX_DL_CACHE = 4096
+MAX_NAME_LEN = 100
+
+
+def is_internal_temp(name: str) -> bool:
+    return name.startswith(TEMP_PREFIXES)
+
+
+def validate_remote_name(name: str) -> None:
+    if not name or name in (".", "..") or len(name) > MAX_NAME_LEN:
+        raise ValueError(f"Invalid or overlong name (len={len(name)}, max={MAX_NAME_LEN}): {name!r}")
+
+
+def now_utc8_str() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d%H%M%S")
 
 
 def http_date(ts_ms: Any) -> str:
@@ -43,6 +62,17 @@ def http_date(ts_ms: Any) -> str:
     return email.utils.formatdate(sec, usegmt=True)
 
 
+def make_etag(item: dict[str, Any], size: Optional[int] = None) -> str:
+    sz = size if size is not None else item.get("size", 0)
+    mtime = item.get("modifyTime") or item.get("createTime") or ROOT_MTIME_MS
+    raw_id = str(item.get("id", "0"))
+    if raw_id.startswith("zero:") or not raw_id.isascii() or '"' in raw_id:
+        safe_id = "z-" + hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+    else:
+        safe_id = raw_id
+    return f'"{safe_id}:{sz}:{mtime}"'
+
+
 def split_raw_path(raw_path: str) -> list[str]:
     clean = raw_path.split("?", 1)[0]
     out = []
@@ -50,12 +80,23 @@ def split_raw_path(raw_path: str) -> list[str]:
         if not seg:
             continue
         decoded = urllib.parse.unquote(seg)
-        if "\x00" in decoded or "/" in decoded or decoded == "..":
+        if "\x00" in decoded or "/" in decoded or "\\" in decoded or decoded == "..":
             raise ValueError("Invalid path segment")
         if decoded == ".":
             continue
         out.append(decoded)
     return out
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    try:
+        dfd = os.open(dir_path, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 class WoCloudWebDAV:
@@ -65,7 +106,7 @@ class WoCloudWebDAV:
         tmp_dir: Path,
         zero_path: Path,
         root_dir_id: str = "0",
-        cache_ttl: float = 15.0,
+        cache_ttl: float = 60.0,
     ):
         self.client = client
         self.tmp_dir = tmp_dir
@@ -75,12 +116,12 @@ class WoCloudWebDAV:
         self.zero_path = zero_path
         self.root_dir_id = root_dir_id
         self.cache_ttl = cache_ttl
-        # dir_id -> (timestamp, generation, dict[name, item])
-        self._dir_cache: dict[str, tuple[float, int, dict[str, dict[str, Any]]]] = {}
+        # dir_id -> (fetched_at, generation, dict[name, item])
+        self._dir_cache: OrderedDict[str, tuple[float, int, dict[str, dict[str, Any]]]] = OrderedDict()
         self._dir_gen: dict[str, int] = {}
-        # (parent_id, name) -> mtime_ms
-        self._zero_files: dict[tuple[str, str], int] = {}
-        self._dl_cache: dict[str, tuple[float, str]] = {}
+        # parent_id -> {name: ts_ms}
+        self._zero_by_parent: dict[str, dict[str, int]] = {}
+        self._dl_cache: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._dir_locks: dict[str, asyncio.Lock] = {}
         self._dl_locks: dict[str, asyncio.Lock] = {}
         self._active_tmps: set[Path] = set()
@@ -92,25 +133,132 @@ class WoCloudWebDAV:
         try:
             raw = json.loads(self.zero_path.read_text(encoding="utf-8"))
             for item in raw:
-                self._zero_files[(str(item["pid"]), str(item["name"]))] = int(item["ts"])
+                pid = str(item["pid"])
+                name = str(item["name"])
+                self._zero_by_parent.setdefault(pid, {})[name] = int(item["ts"])
         except Exception as e:
             log.warning("Failed to load zero_files: %s", e)
 
     def _save_zero_files(self) -> None:
-        self.zero_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = json.dumps(
-            [{"pid": pid, "name": name, "ts": ts} for (pid, name), ts in self._zero_files.items()],
-            ensure_ascii=False,
-        )
+        self.zero_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        records = [
+            {"pid": pid, "name": name, "ts": ts}
+            for pid, names in self._zero_by_parent.items()
+            for name, ts in names.items()
+        ]
+        payload = json.dumps(records, ensure_ascii=False)
         fd, tmp_name = tempfile.mkstemp(dir=self.zero_path.parent, prefix=".zero.")
         tmp_p = Path(tmp_name)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp_p, 0o600)
             tmp_p.replace(self.zero_path)
-        except Exception as e:
+            _fsync_dir(self.zero_path.parent)
+        except Exception:
             tmp_p.unlink(missing_ok=True)
-            log.warning("Failed to save zero_files: %s", e)
+            raise
+
+    def _has_zero(self, parent_id: str, name: str) -> bool:
+        return name in self._zero_by_parent.get(str(parent_id), {})
+
+    def _set_zero(self, parent_id: str, name: str, ts_ms: int) -> None:
+        pid = str(parent_id)
+        prev = self._zero_by_parent.get(pid, {}).get(name)
+        self._zero_by_parent.setdefault(pid, {})[name] = ts_ms
+        try:
+            self._save_zero_files()
+        except Exception:
+            if prev is None:
+                bucket = self._zero_by_parent.get(pid)
+                if bucket:
+                    bucket.pop(name, None)
+                    if not bucket:
+                        self._zero_by_parent.pop(pid, None)
+            else:
+                self._zero_by_parent[pid][name] = prev
+            raise
+
+    def _pop_zero(self, parent_id: str, name: str) -> Optional[int]:
+        pid = str(parent_id)
+        bucket = self._zero_by_parent.get(pid)
+        if not bucket or name not in bucket:
+            return None
+        ts_ms = bucket.pop(name)
+        if not bucket:
+            self._zero_by_parent.pop(pid, None)
+        try:
+            self._save_zero_files()
+        except Exception:
+            self._zero_by_parent.setdefault(pid, {})[name] = ts_ms
+            raise
+        return ts_ms
+
+    def _replace_zero(self, parent_id: str, old_name: str, new_name: str, ts_ms: int) -> None:
+        pid = str(parent_id)
+        bucket = self._zero_by_parent.setdefault(pid, {})
+        prev_old = bucket.get(old_name)
+        prev_new = bucket.get(new_name)
+        if old_name != new_name:
+            bucket.pop(old_name, None)
+        bucket[new_name] = ts_ms
+        try:
+            self._save_zero_files()
+        except Exception:
+            if prev_new is None:
+                bucket.pop(new_name, None)
+            else:
+                bucket[new_name] = prev_new
+            if prev_old is not None and old_name != new_name:
+                bucket[old_name] = prev_old
+            if not bucket:
+                self._zero_by_parent.pop(pid, None)
+            raise
+
+    def _move_zero(
+        self,
+        src_parent_id: str,
+        src_name: str,
+        dst_parent_id: str,
+        dst_name: str,
+        overwrite_name: Optional[str] = None,
+    ) -> int:
+        spid = str(src_parent_id)
+        dpid = str(dst_parent_id)
+        src_bucket = self._zero_by_parent.get(spid, {})
+        prev_src = src_bucket.get(src_name)
+        ts_ms = prev_src if prev_src is not None else int(time.time() * 1000)
+        dst_bucket = self._zero_by_parent.get(dpid, {})
+        prev_overwrite = dst_bucket.get(overwrite_name) if overwrite_name else None
+        prev_dst = dst_bucket.get(dst_name)
+
+        if src_name in src_bucket:
+            src_bucket.pop(src_name, None)
+            if not src_bucket and spid != dpid:
+                self._zero_by_parent.pop(spid, None)
+        if overwrite_name and overwrite_name in dst_bucket:
+            dst_bucket.pop(overwrite_name, None)
+        self._zero_by_parent.setdefault(dpid, {})[dst_name] = ts_ms
+        try:
+            self._save_zero_files()
+        except Exception:
+            if prev_dst is None:
+                db = self._zero_by_parent.get(dpid)
+                if db is not None:
+                    db.pop(dst_name, None)
+            else:
+                self._zero_by_parent.setdefault(dpid, {})[dst_name] = prev_dst
+            if overwrite_name and prev_overwrite is not None:
+                self._zero_by_parent.setdefault(dpid, {})[overwrite_name] = prev_overwrite
+            if db := self._zero_by_parent.get(dpid):
+                if not db:
+                    self._zero_by_parent.pop(dpid, None)
+            if prev_src is not None:
+                self._zero_by_parent.setdefault(spid, {})[src_name] = prev_src
+            raise
+        return ts_ms
 
     def cleanup_tmps(self) -> None:
         for p in list(self._active_tmps):
@@ -122,28 +270,74 @@ class WoCloudWebDAV:
 
     def _get_dir_lock(self, dir_id: str) -> asyncio.Lock:
         dir_id = str(dir_id)
-        if dir_id not in self._dir_locks:
-            self._dir_locks[dir_id] = asyncio.Lock()
-        return self._dir_locks[dir_id]
+        lock = self._dir_locks.get(dir_id)
+        if lock is None:
+            if len(self._dir_locks) >= MAX_CACHED_DIRS:
+                for k in list(self._dir_locks):
+                    if k not in self._dir_cache and not self._dir_locks[k].locked():
+                        self._dir_locks.pop(k, None)
+            lock = asyncio.Lock()
+            self._dir_locks[dir_id] = lock
+        return lock
 
     def _get_dl_lock(self, fid: str) -> asyncio.Lock:
-        if fid not in self._dl_locks:
-            self._dl_locks[fid] = asyncio.Lock()
-        return self._dl_locks[fid]
+        lock = self._dl_locks.get(fid)
+        if lock is None:
+            if len(self._dl_locks) >= MAX_DL_CACHE:
+                for k in list(self._dl_locks):
+                    if k not in self._dl_cache and not self._dl_locks[k].locked():
+                        self._dl_locks.pop(k, None)
+            lock = asyncio.Lock()
+            self._dl_locks[fid] = lock
+        return lock
 
     def invalidate_dir(self, dir_id: str) -> None:
         dir_id = str(dir_id)
         self._dir_gen[dir_id] = self._dir_gen.get(dir_id, 0) + 1
         self._dir_cache.pop(dir_id, None)
 
+    def _store_dir_cache(
+        self,
+        dir_id: str,
+        gen: int,
+        mapping: dict[str, dict[str, Any]],
+        fetched_at: Optional[float] = None,
+    ) -> None:
+        dir_id = str(dir_id)
+        ts = time.monotonic() if fetched_at is None else fetched_at
+        self._dir_cache[dir_id] = (ts, gen, mapping)
+        self._dir_cache.move_to_end(dir_id)
+        while len(self._dir_cache) > MAX_CACHED_DIRS:
+            oldest_key, _ = self._dir_cache.popitem(last=False)
+            lock = self._dir_locks.get(oldest_key)
+            if lock is None or not lock.locked():
+                self._dir_gen.pop(oldest_key, None)
+
+    def _cache_upsert_locked(self, dir_id: str, name: str, item: dict[str, Any]) -> None:
+        dir_id = str(dir_id)
+        new_gen = self._dir_gen.get(dir_id, 0) + 1
+        self._dir_gen[dir_id] = new_gen
+        cached = self._dir_cache.get(dir_id)
+        if cached is not None:
+            new_map = dict(cached[2])
+            new_map[name] = item
+            self._store_dir_cache(dir_id, new_gen, new_map, fetched_at=cached[0])
+
+    def _cache_remove_locked(self, dir_id: str, name: str) -> None:
+        dir_id = str(dir_id)
+        new_gen = self._dir_gen.get(dir_id, 0) + 1
+        self._dir_gen[dir_id] = new_gen
+        cached = self._dir_cache.get(dir_id)
+        if cached is not None:
+            new_map = dict(cached[2])
+            new_map.pop(name, None)
+            self._store_dir_cache(dir_id, new_gen, new_map, fetched_at=cached[0])
+
     def _evict_subtree(self, dir_id: str, _save: bool = True) -> bool:
         dir_id = str(dir_id)
         cached = self._dir_cache.pop(dir_id, None)
         self._dir_gen[dir_id] = self._dir_gen.get(dir_id, 0) + 1
-        removed_zero = [k for k in self._zero_files if k[0] == dir_id]
-        for k in removed_zero:
-            self._zero_files.pop(k, None)
-        changed = bool(removed_zero)
+        changed = bool(self._zero_by_parent.pop(dir_id, None))
         if cached:
             for item in cached[2].values():
                 if item.get("type") == 0:
@@ -157,8 +351,7 @@ class WoCloudWebDAV:
 
     async def _delete_item(self, parent_id: str, item: dict[str, Any]) -> None:
         if item.get("_zero"):
-            self._zero_files.pop((parent_id, item["name"]), None)
-            self._save_zero_files()
+            self._pop_zero(parent_id, item["name"])
         elif item.get("type") == 0:
             await self.client.delete_items(dir_ids=[str(item["id"])])
             self._evict_subtree(str(item["id"]))
@@ -170,55 +363,78 @@ class WoCloudWebDAV:
     async def _rename_with_retry(self, item_id: str, new_name: str, is_dir: bool) -> None:
         try:
             await self.client.rename_item(item_id, new_name, is_dir=is_dir)
+        except WoCloudAPIError:
+            raise
         except Exception:
             await asyncio.sleep(0.5)
             await self.client.rename_item(item_id, new_name, is_dir=is_dir)
 
+    def _zero_item(self, parent_id: str, name: str, ts_ms: int) -> dict[str, Any]:
+        return {
+            "id": f"zero:{parent_id}:{name}",
+            "fid": "",
+            "name": name,
+            "size": 0,
+            "type": 1,
+            "modifyTime": ts_ms,
+            "createTime": ts_ms,
+            "_zero": True,
+        }
+
     def _build_mapping(self, dir_id: str, res: dict[str, Any]) -> dict[str, dict[str, Any]]:
         mapping: dict[str, dict[str, Any]] = {}
         for d in res.get("dirs", []):
+            name = d["name"]
+            if is_internal_temp(name):
+                continue
             d_copy = dict(d)
             d_copy["type"] = 0
-            mapping[d_copy["name"]] = d_copy
+            mapping[name] = d_copy
         for item in res.get("files", []):
             name = item["name"]
+            if is_internal_temp(name):
+                continue
             if name in mapping and mapping[name].get("type") != item.get("type"):
                 log.warning("Name collision in dir %s: %s", dir_id, name)
             mapping[name] = item
-        for (pid, name), ts_ms in list(self._zero_files.items()):
-            if pid == dir_id and name not in mapping:
-                mapping[name] = {
-                    "id": f"zero:{pid}:{name}",
-                    "fid": "",
-                    "name": name,
-                    "size": 0,
-                    "type": 1,
-                    "modifyTime": ts_ms,
-                    "createTime": ts_ms,
-                    "_zero": True,
-                }
+        remote_folded = {k.casefold() for k in mapping}
+        for name, ts_ms in list(self._zero_by_parent.get(dir_id, {}).items()):
+            if name not in mapping and name.casefold() not in remote_folded:
+                mapping[name] = self._zero_item(dir_id, name, ts_ms)
         return mapping
+
+    def _find_conflict(self, children: dict[str, dict[str, Any]], name: str) -> Optional[dict[str, Any]]:
+        cur = children.get(name)
+        if cur is not None:
+            return cur
+        folded = name.casefold()
+        for k, v in children.items():
+            if k.casefold() == folded:
+                return v
+        return None
 
     async def get_children(self, dir_id: str, bypass_cache: bool = False) -> dict[str, dict[str, Any]]:
         dir_id = str(dir_id)
         if not bypass_cache:
             cached = self._dir_cache.get(dir_id)
             if cached and (time.monotonic() - cached[0]) < self.cache_ttl:
-                return cached[2]
+                self._dir_cache.move_to_end(dir_id)
+                return dict(cached[2])
         async with self._get_dir_lock(dir_id):
-            return await self._get_children_locked(dir_id, bypass_cache=bypass_cache)
+            return dict(await self._get_children_locked(dir_id, bypass_cache=bypass_cache))
 
     async def _get_children_locked(self, dir_id: str, bypass_cache: bool = False) -> dict[str, dict[str, Any]]:
         dir_id = str(dir_id)
         if not bypass_cache:
             cached = self._dir_cache.get(dir_id)
             if cached and (time.monotonic() - cached[0]) < self.cache_ttl:
+                self._dir_cache.move_to_end(dir_id)
                 return cached[2]
         gen_before = self._dir_gen.get(dir_id, 0)
         res = await self.client.list_dir(dir_id)
         mapping = self._build_mapping(dir_id, res)
         if self._dir_gen.get(dir_id, 0) == gen_before:
-            self._dir_cache[dir_id] = (time.monotonic(), gen_before, mapping)
+            self._store_dir_cache(dir_id, gen_before, mapping)
         return mapping
 
     async def resolve(self, parts: list[str]) -> tuple[Optional[str], Optional[dict[str, Any]]]:
@@ -232,6 +448,8 @@ class WoCloudWebDAV:
             }
         cur_id = self.root_dir_id
         for idx, name in enumerate(parts):
+            if is_internal_temp(name):
+                return (cur_id if idx == len(parts) - 1 else None), None
             children = await self.get_children(cur_id)
             item = children.get(name)
             if item is None:
@@ -243,17 +461,37 @@ class WoCloudWebDAV:
             cur_id = str(item["id"])
         return None, None
 
+    async def _resolve_parent_locked(self, parts: list[str]) -> Optional[str]:
+        """Resolve parent directory ID without caching the leaf lookup."""
+        if not parts:
+            return None
+        cur_id = self.root_dir_id
+        for name in parts[:-1]:
+            if is_internal_temp(name):
+                return None
+            children = await self.get_children(cur_id)
+            item = children.get(name)
+            if item is None or item.get("type") != 0:
+                return None
+            cur_id = str(item["id"])
+        return cur_id
+
     async def get_download_url_cached(self, fid: str, failed_url: Optional[str] = None) -> str:
         now = time.monotonic()
         cached = self._dl_cache.get(fid)
         if cached and (now - cached[0]) < 300 and cached[1] != failed_url:
+            self._dl_cache.move_to_end(fid)
             return cached[1]
         async with self._get_dl_lock(fid):
             cached = self._dl_cache.get(fid)
             if cached and (time.monotonic() - cached[0]) < 300 and cached[1] != failed_url:
+                self._dl_cache.move_to_end(fid)
                 return cached[1]
             url = await self.client.get_download_url(fid)
             self._dl_cache[fid] = (time.monotonic(), url)
+            self._dl_cache.move_to_end(fid)
+            while len(self._dl_cache) > MAX_DL_CACHE:
+                self._dl_cache.popitem(last=False)
             return url
 
     def _build_propfind_xml(self, entries: list[tuple[str, dict[str, Any]]]) -> bytes:
@@ -284,7 +522,7 @@ class WoCloudWebDAV:
             lastmod = ET.SubElement(prop, f"{{{DAV_NS}}}getlastmodified")
             lastmod.text = http_date(mtime)
             etag = ET.SubElement(prop, f"{{{DAV_NS}}}getetag")
-            etag.text = f'"{item.get("id", "0")}:{item.get("size", 0)}:{mtime}"'
+            etag.text = make_etag(item)
 
             status = ET.SubElement(propstat, f"{{{DAV_NS}}}status")
             status.text = "HTTP/1.1 200 OK"
@@ -302,7 +540,9 @@ class WoCloudWebDAV:
 
     async def handle_propfind(self, request: web.Request) -> web.Response:
         parts = split_raw_path(request.rel_url.raw_path)
-        depth = request.headers.get("Depth", "0").lower()
+        depth = request.headers.get("Depth", "0").strip().lower()
+        if depth not in ("0", "1", "infinity"):
+            return web.Response(status=400, text="Invalid Depth")
         if depth == "infinity":
             return web.Response(
                 status=403,
@@ -319,6 +559,8 @@ class WoCloudWebDAV:
         if item.get("type") == 0 and depth != "0":
             children = await self.get_children(str(item["id"]))
             for name, child in children.items():
+                if is_internal_temp(name):
+                    continue
                 child_href = f"{base_href}/{name}" if base_href else name
                 entries.append((child_href, child))
 
@@ -332,7 +574,7 @@ class WoCloudWebDAV:
 
     async def handle_get_head(self, request: web.Request) -> web.StreamResponse:
         parts = split_raw_path(request.rel_url.raw_path)
-        _, item = await self.resolve(parts)
+        parent_id, item = await self.resolve(parts)
         if item is None:
             return web.Response(status=404)
         if item.get("type") == 0:
@@ -340,87 +582,179 @@ class WoCloudWebDAV:
 
         size = int(item.get("size", 0))
         lastmod = http_date(item.get("modifyTime") or item.get("createTime"))
+        etag = make_etag(item, size=size)
+        inm = request.headers.get("If-None-Match")
+        if inm and (inm.strip() == "*" or any(tok.strip() == etag for tok in inm.split(","))):
+            return web.Response(status=304, headers={"ETag": etag, "Last-Modified": lastmod})
+
+        ctype, _ = mimetypes.guess_type(item.get("name", ""))
         if item.get("_zero") or size == 0:
-            return web.Response(
-                status=200,
-                body=b"",
-                headers={
-                    "Accept-Ranges": "bytes",
-                    "Last-Modified": lastmod,
-                },
-            )
+            if "Range" in request.headers:
+                return web.Response(
+                    status=416,
+                    headers={"Content-Range": "bytes */0", "ETag": etag, "Last-Modified": lastmod},
+                )
+            zero_headers = {
+                "Content-Length": "0",
+                "Accept-Ranges": "bytes",
+                "Last-Modified": lastmod,
+                "ETag": etag,
+            }
+            if ctype:
+                zero_headers["Content-Type"] = ctype
+            return web.Response(status=200, body=b"", headers=zero_headers)
 
         if request.method == "HEAD":
-            return web.Response(
-                status=200,
-                headers={
-                    "Content-Length": str(size),
-                    "Accept-Ranges": "bytes",
-                    "Last-Modified": lastmod,
-                },
-            )
+            head_headers = {
+                "Content-Length": str(size),
+                "Accept-Ranges": "bytes",
+                "Last-Modified": lastmod,
+                "ETag": etag,
+            }
+            if ctype:
+                head_headers["Content-Type"] = ctype
+            return web.Response(status=200, headers=head_headers)
 
-        fid = item["fid"]
+        fid = item.get("fid") or item["id"]
         dl_headers = {"Accept-Encoding": "identity"}
         if "Range" in request.headers:
             dl_headers["Range"] = request.headers["Range"]
 
-        s = await self.client.http()
-        url = await self.get_download_url_cached(fid)
+        s = await self.client.download_http()
+        url = await self.get_download_url_cached(str(fid))
         for attempt in range(2):
-            async with s.get(url, headers=dl_headers) as upstream:
-                if upstream.status in (401, 403) and attempt == 0:
-                    url = await self.get_download_url_cached(fid, failed_url=url)
+            try:
+                async with s.get(url, headers=dl_headers) as upstream:
+                    if upstream.status in (401, 403) and attempt == 0:
+                        url = await self.get_download_url_cached(str(fid), failed_url=url)
+                        continue
+                    if upstream.status == 404:
+                        self._dl_cache.pop(str(fid), None)
+                        if parent_id is not None:
+                            self.invalidate_dir(parent_id)
+                    if upstream.status not in (200, 206):
+                        fwd = {"ETag": etag, "Last-Modified": lastmod}
+                        for h in ("Content-Range", "Retry-After"):
+                            if h in upstream.headers:
+                                fwd[h] = upstream.headers[h]
+                        return web.Response(status=upstream.status, headers=fwd)
+                    resp_headers = {
+                        "Accept-Ranges": "bytes",
+                        "Last-Modified": lastmod,
+                        "ETag": etag,
+                    }
+                    if "Content-Type" in upstream.headers:
+                        resp_headers["Content-Type"] = upstream.headers["Content-Type"]
+                    elif ctype:
+                        resp_headers["Content-Type"] = ctype
+                    if "Content-Encoding" not in upstream.headers:
+                        for h in ("Content-Length", "Content-Range"):
+                            if h in upstream.headers:
+                                resp_headers[h] = upstream.headers[h]
+                    resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
+                    await resp.prepare(request)
+                    try:
+                        async for chunk in upstream.content.iter_chunked(256 * 1024):
+                            await resp.write(chunk)
+                        await resp.write_eof()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        log.debug("Stream aborted for %s: %s", request.path, e)
+                        resp.force_close()
+                    return resp
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                if attempt == 0:
+                    await asyncio.sleep(0.3)
                     continue
-                if upstream.status == 404:
-                    self._dl_cache.pop(fid, None)
-                if upstream.status not in (200, 206):
-                    fwd = {}
-                    for h in ("Content-Range", "Retry-After"):
-                        if h in upstream.headers:
-                            fwd[h] = upstream.headers[h]
-                    return web.Response(status=upstream.status, headers=fwd)
-                resp_headers = {"Accept-Ranges": "bytes", "Last-Modified": lastmod}
-                if "Content-Type" in upstream.headers:
-                    resp_headers["Content-Type"] = upstream.headers["Content-Type"]
-                if "Content-Encoding" not in upstream.headers:
-                    for h in ("Content-Length", "Content-Range"):
-                        if h in upstream.headers:
-                            resp_headers[h] = upstream.headers[h]
-                resp = web.StreamResponse(status=upstream.status, headers=resp_headers)
-                await resp.prepare(request)
-                try:
-                    async for chunk in upstream.content.iter_chunked(256 * 1024):
-                        await resp.write(chunk)
-                    await resp.write_eof()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    log.debug("Stream aborted for %s: %s", request.path, e)
-                    resp.force_close()
-                return resp
+                return web.Response(status=502)
         return web.Response(status=502)
 
     async def handle_mkcol(self, request: web.Request) -> web.Response:
+        if request.content_length and request.content_length > 0:
+            return web.Response(status=415)
         if request.can_read_body:
-            body = await request.read()
+            body = await request.content.read(1)
             if body:
                 return web.Response(status=415)
         parts = split_raw_path(request.rel_url.raw_path)
         if not parts:
             return web.Response(status=405)
-        parent_id, _ = await self.resolve(parts)
+        name = parts[-1]
+        validate_remote_name(name)
+        if is_internal_temp(name):
+            return web.Response(status=403)
+        parent_id = await self._resolve_parent_locked(parts)
         if parent_id is None:
             return web.Response(status=409)
         async with self._get_dir_lock(parent_id):
-            children = await self._get_children_locked(parent_id, bypass_cache=True)
-            if parts[-1] in children:
+            children = await self._get_children_locked(parent_id, bypass_cache=False)
+            if self._find_conflict(children, name) is not None:
                 return web.Response(status=405)
             try:
-                await self.client.create_dir(parent_id, parts[-1])
-            finally:
-                self.invalidate_dir(parent_id)
+                new_id = await self.client.create_dir(parent_id, name)
+            except WoCloudAPIError as e:
+                if e.code == "130012":
+                    children = await self._get_children_locked(parent_id, bypass_cache=True)
+                    if self._find_conflict(children, name) is not None:
+                        return web.Response(status=405)
+                raise
+            ts = now_utc8_str()
+            self._cache_upsert_locked(
+                parent_id,
+                name,
+                {"id": new_id, "name": name, "type": 0, "size": 0, "modifyTime": ts, "createTime": ts},
+            )
         return web.Response(status=201)
+
+    async def _find_uploaded_tmp(
+        self,
+        parent_id: str,
+        tmp_remote: str,
+        upload_res: dict[str, Any],
+    ) -> tuple[dict[str, Any], Optional[dict[str, dict[str, Any]]]]:
+        item = upload_res.get("_item")
+        if item is not None:
+            return item, None
+        recent = await self.client.find_recent_item(parent_id, tmp_remote)
+        if recent is not None:
+            return recent, None
+        children = await self._get_children_locked(parent_id, bypass_cache=True)
+        found = children.get(tmp_remote)
+        if found is None:
+            raise RuntimeError("Uploaded temp file not found in listing")
+        return found, children
+
+    async def _atomic_replace_file_locked(
+        self,
+        parent_id: str,
+        tmp_item: dict[str, Any],
+        name: str,
+        cur: Optional[dict[str, Any]],
+    ) -> None:
+        """Replace `cur` with `tmp_item` without deleting `cur` prior to committing `tmp_item`."""
+        tmp_id = str(tmp_item["id"])
+        if cur is not None and not cur.get("_zero"):
+            cur_id = str(cur["id"])
+            cur_name = str(cur.get("name") or name)
+            bak_name = f".wcbak-{uuid.uuid4().hex[:12]}"
+            await self._rename_with_retry(cur_id, bak_name, is_dir=False)
+            try:
+                await self._rename_with_retry(tmp_id, name, is_dir=False)
+            except Exception:
+                try:
+                    await self._rename_with_retry(cur_id, cur_name, is_dir=False)
+                except Exception:
+                    log.error("Failed to roll back backup %s -> %s", bak_name, cur_name)
+                raise
+            try:
+                await self.client.delete_items(file_ids=[cur_id])
+            except Exception as e:
+                log.warning("New file %s committed, but failed to delete old %s: %s", name, bak_name, e)
+            if cur.get("fid"):
+                self._dl_cache.pop(str(cur["fid"]), None)
+        else:
+            await self._rename_with_retry(tmp_id, name, is_dir=False)
 
     async def handle_put(self, request: web.Request) -> web.Response:
         if "Content-Range" in request.headers:
@@ -428,13 +762,16 @@ class WoCloudWebDAV:
         parts = split_raw_path(request.rel_url.raw_path)
         if not parts:
             return web.Response(status=405)
+        name = parts[-1]
+        validate_remote_name(name)
+        if is_internal_temp(name):
+            return web.Response(status=403)
         parent_id, pre_existing = await self.resolve(parts)
         if parent_id is None:
             return web.Response(status=409)
         if pre_existing is not None and pre_existing.get("type") == 0:
             return web.Response(status=409)
 
-        name = parts[-1]
         tmp_fd, tmp_name = tempfile.mkstemp(dir=self.tmp_dir, prefix="put_")
         tmp_path = Path(tmp_name)
         self._active_tmps.add(tmp_path)
@@ -446,54 +783,112 @@ class WoCloudWebDAV:
 
             if total == 0:
                 async with self._get_dir_lock(parent_id):
-                    try:
-                        children = await self._get_children_locked(parent_id, bypass_cache=True)
-                        cur = children.get(name)
-                        if cur is not None and cur.get("type") == 0:
-                            return web.Response(status=409)
-                        if cur is not None and not cur.get("_zero"):
-                            await self._delete_item(parent_id, cur)
-                        self._zero_files[(parent_id, name)] = int(time.time() * 1000)
-                        self._save_zero_files()
-                        return web.Response(status=201 if cur is None else 204)
-                    finally:
-                        self.invalidate_dir(parent_id)
+                    children = await self._get_children_locked(parent_id, bypass_cache=False)
+                    cur = self._find_conflict(children, name)
+                    if cur is not None and cur.get("type") == 0:
+                        return web.Response(status=409)
+                    ts_ms = int(time.time() * 1000)
+                    if cur is not None and not cur.get("_zero"):
+                        # Keep existing remote file via .wcbak-* until zero marker is durably saved
+                        cur_id = str(cur["id"])
+                        cur_name = str(cur.get("name") or name)
+                        bak_name = f".wcbak-{uuid.uuid4().hex[:12]}"
+                        await self._rename_with_retry(cur_id, bak_name, is_dir=False)
+                        try:
+                            self._set_zero(parent_id, name, ts_ms)
+                        except Exception:
+                            try:
+                                await self._rename_with_retry(cur_id, cur_name, is_dir=False)
+                            except Exception:
+                                log.error("Failed to roll back backup %s -> %s", bak_name, cur_name)
+                            raise
+                        try:
+                            await self.client.delete_items(file_ids=[cur_id])
+                        except Exception as e:
+                            log.warning("Zero file %s persisted, but failed to delete old %s: %s", name, bak_name, e)
+                        if cur.get("fid"):
+                            self._dl_cache.pop(str(cur["fid"]), None)
+                        if cur_name != name:
+                            self._cache_remove_locked(parent_id, cur_name)
+                    elif cur is not None and cur.get("_zero"):
+                        old_name = str(cur.get("name") or name)
+                        self._replace_zero(parent_id, old_name, name, ts_ms)
+                        if old_name != name:
+                            self._cache_remove_locked(parent_id, old_name)
+                    else:
+                        self._set_zero(parent_id, name, ts_ms)
+                    self._cache_upsert_locked(parent_id, name, self._zero_item(parent_id, name, ts_ms))
+                    return web.Response(status=201 if cur is None else 204)
 
             # Upload outside dir lock using a short collision-free temp remote name
             tmp_remote = f".wctmp-{uuid.uuid4().hex[:12]}"
-            await self.client.upload_file(tmp_path, parent_id, remote_name=tmp_remote)
+            upload_res = await self.client.upload_file(tmp_path, parent_id, remote_name=tmp_remote)
 
             async with self._get_dir_lock(parent_id):
-                deleted_old = False
-                tmp_item = None
+                tmp_item: Optional[dict[str, Any]] = None
+                committed_ok = False
                 try:
-                    children = await self._get_children_locked(parent_id, bypass_cache=True)
-                    tmp_item = children.get(tmp_remote)
-                    if tmp_item is None:
-                        raise RuntimeError("Uploaded temp file not found in listing")
-                    cur = children.get(name)
+                    tmp_item, fresh_children = await self._find_uploaded_tmp(parent_id, tmp_remote, upload_res)
+                    children = (
+                        fresh_children
+                        if fresh_children is not None
+                        else await self._get_children_locked(parent_id, bypass_cache=False)
+                    )
+                    cur = self._find_conflict(children, name)
                     if cur is not None and cur.get("type") == 0:
                         await self.client.delete_items(file_ids=[str(tmp_item["id"])])
                         return web.Response(status=409)
-                    if cur is not None and not cur.get("_zero"):
-                        await self._delete_item(parent_id, cur)
-                        deleted_old = True
-                    await self._rename_with_retry(str(tmp_item["id"]), name, is_dir=False)
-                    if (parent_id, name) in self._zero_files:
-                        self._zero_files.pop((parent_id, name), None)
-                        self._save_zero_files()
+
+                    try:
+                        await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                    except WoCloudAPIError as e:
+                        if e.code == "130012" and (cur is None or cur.get("_zero")):
+                            # Stale cache missed an external file; refresh and re-try atomic swap
+                            children = await self._get_children_locked(parent_id, bypass_cache=True)
+                            cur = self._find_conflict(children, name)
+                            if cur is not None and cur.get("type") == 0:
+                                await self.client.delete_items(file_ids=[str(tmp_item["id"])])
+                                return web.Response(status=409)
+                            await self._atomic_replace_file_locked(parent_id, tmp_item, name, cur)
+                        else:
+                            raise
+                    committed_ok = True
+
+                    if cur is not None and cur.get("name") and cur["name"] != name:
+                        self._cache_remove_locked(parent_id, str(cur["name"]))
+                    zero_to_pop: Optional[str] = None
+                    if cur is not None and cur.get("_zero"):
+                        zero_to_pop = str(cur["name"])
+                    elif self._has_zero(parent_id, name):
+                        zero_to_pop = name
+                    if zero_to_pop is not None:
+                        try:
+                            self._pop_zero(parent_id, zero_to_pop)
+                        except Exception as e:
+                            log.warning("File %s committed, but failed to prune zero marker %s: %s", name, zero_to_pop, e)
+
+                    committed = dict(tmp_item)
+                    committed["name"] = name
+                    committed["size"] = total
+                    committed["type"] = 1
+                    committed.setdefault("modifyTime", now_utc8_str())
+                    committed.setdefault("createTime", committed["modifyTime"])
+                    self._cache_upsert_locked(parent_id, name, committed)
                     return web.Response(status=201 if cur is None else 204)
                 except Exception:
-                    if tmp_item is not None and not deleted_old:
-                        try:
-                            await self.client.delete_items(file_ids=[str(tmp_item["id"])])
-                        except Exception:
-                            log.warning("Failed to clean up remote temp %s", tmp_remote)
-                    elif deleted_old:
-                        log.error("Old file %s deleted but rename of %s failed", name, tmp_remote)
+                    if not committed_ok:
+                        orphan = tmp_item
+                        if orphan is None:
+                            try:
+                                orphan = await self.client.find_recent_item(parent_id, tmp_remote)
+                            except Exception:
+                                orphan = None
+                        if orphan is not None:
+                            try:
+                                await self.client.delete_items(file_ids=[str(orphan["id"])])
+                            except Exception:
+                                log.warning("Failed to clean up remote temp %s", tmp_remote)
                     raise
-                finally:
-                    self.invalidate_dir(parent_id)
         finally:
             self._active_tmps.discard(tmp_path)
             tmp_path.unlink(missing_ok=True)
@@ -502,18 +897,32 @@ class WoCloudWebDAV:
         parts = split_raw_path(request.rel_url.raw_path)
         if not parts:
             return web.Response(status=403)
-        parent_id, _ = await self.resolve(parts)
+        name = parts[-1]
+        if is_internal_temp(name):
+            return web.Response(status=404)
+        parent_id = await self._resolve_parent_locked(parts)
         if parent_id is None:
             return web.Response(status=404)
         async with self._get_dir_lock(parent_id):
-            try:
+            children = await self._get_children_locked(parent_id, bypass_cache=False)
+            item = children.get(name)
+            if item is None:
                 children = await self._get_children_locked(parent_id, bypass_cache=True)
-                item = children.get(parts[-1])
+                item = children.get(name)
                 if item is None:
                     return web.Response(status=404)
-                await self._delete_item(parent_id, item)
-            finally:
-                self.invalidate_dir(parent_id)
+            if item.get("_zero"):
+                self._pop_zero(parent_id, item["name"])
+                self._cache_remove_locked(parent_id, name)
+            elif item.get("type") == 0:
+                await self.client.delete_items(dir_ids=[str(item["id"])])
+                self._cache_remove_locked(parent_id, name)
+                self._evict_subtree(str(item["id"]))
+            else:
+                await self.client.delete_items(file_ids=[str(item["id"])])
+                self._cache_remove_locked(parent_id, name)
+                if item.get("fid"):
+                    self._dl_cache.pop(str(item["fid"]), None)
         return web.Response(status=204)
 
     async def handle_move(self, request: web.Request) -> web.Response:
@@ -522,62 +931,96 @@ class WoCloudWebDAV:
         if not src_parts or not dest_header:
             return web.Response(status=400)
         dest_url = urllib.parse.urlsplit(dest_header)
+        if dest_url.netloc and request.host and dest_url.netloc != request.host:
+            return web.Response(status=502)
         dst_parts = split_raw_path(dest_url.path)
         if not dst_parts:
             return web.Response(status=403)
 
-        if src_parts == dst_parts:
-            return web.Response(status=204)
-        if len(dst_parts) > len(src_parts) and dst_parts[: len(src_parts)] == src_parts:
-            return web.Response(status=403)
-        if len(src_parts) > len(dst_parts) and src_parts[: len(dst_parts)] == dst_parts:
+        src_name = src_parts[-1]
+        dst_name = dst_parts[-1]
+        validate_remote_name(dst_name)
+        if is_internal_temp(src_name) or is_internal_temp(dst_name):
             return web.Response(status=403)
 
-        src_parent_id, _ = await self.resolve(src_parts)
+        src_folded = [p.casefold() for p in src_parts]
+        dst_folded = [p.casefold() for p in dst_parts]
+        if len(dst_folded) > len(src_folded) and dst_folded[: len(src_folded)] == src_folded:
+            return web.Response(status=403)
+        if len(src_folded) > len(dst_folded) and src_folded[: len(dst_folded)] == dst_folded:
+            return web.Response(status=403)
+
+        src_parent_id = await self._resolve_parent_locked(src_parts)
         if src_parent_id is None:
             return web.Response(status=404)
+        if src_parts == dst_parts:
+            children = await self.get_children(src_parent_id)
+            return web.Response(status=204 if src_name in children else 404)
 
-        dst_parent_id, _ = await self.resolve(dst_parts)
+        dst_parent_id = await self._resolve_parent_locked(dst_parts)
         if dst_parent_id is None:
             return web.Response(status=409)
 
         overwrite = request.headers.get("Overwrite", "T").upper() != "F"
         lock_ids = sorted({str(src_parent_id), str(dst_parent_id)})
-
         async with contextlib.AsyncExitStack() as stack:
             for lid in lock_ids:
                 await stack.enter_async_context(self._get_dir_lock(lid))
-            try:
+
+            src_children = await self._get_children_locked(src_parent_id, bypass_cache=False)
+            src_item = src_children.get(src_name)
+            if src_item is None:
                 src_children = await self._get_children_locked(src_parent_id, bypass_cache=True)
-                src_item = src_children.get(src_parts[-1])
+                src_item = src_children.get(src_name)
                 if src_item is None:
                     return web.Response(status=404)
 
-                dst_children = (
-                    src_children
-                    if dst_parent_id == src_parent_id
-                    else await self._get_children_locked(dst_parent_id, bypass_cache=True)
-                )
-                dst_existing = dst_children.get(dst_parts[-1])
-                if dst_existing is not None and not overwrite:
-                    return web.Response(status=412)
+            dst_children = (
+                src_children
+                if dst_parent_id == src_parent_id
+                else await self._get_children_locked(dst_parent_id, bypass_cache=False)
+            )
+            dst_existing = self._find_conflict(dst_children, dst_name)
+            is_self_rename = (
+                dst_existing is not None
+                and str(dst_existing.get("id")) == str(src_item.get("id"))
+                and bool(dst_existing.get("_zero")) == bool(src_item.get("_zero"))
+            )
+            if is_self_rename:
+                dst_existing = None
+            if dst_existing is not None and not overwrite:
+                return web.Response(status=412)
+            if dst_existing is not None and dst_existing.get("type") == 0 and src_item.get("type") != 0:
+                return web.Response(status=409)
 
-                if dst_existing is not None:
-                    await self._delete_item(dst_parent_id, dst_existing)
+            is_dir = src_item.get("type") == 0
+            bak_item: Optional[dict[str, Any]] = None
+            bak_name: Optional[str] = None
+            bak_is_dir = False
+            if dst_existing is not None and not dst_existing.get("_zero"):
+                bak_item = dst_existing
+                bak_is_dir = bak_item.get("type") == 0
+                bak_name = f".wcbak-{uuid.uuid4().hex[:12]}"
+                await self._rename_with_retry(str(bak_item["id"]), bak_name, is_dir=bak_is_dir)
 
-                is_dir = src_item.get("type") == 0
-                src_name = src_parts[-1]
-                dst_name = dst_parts[-1]
-
+            try:
                 if src_item.get("_zero"):
-                    ts = self._zero_files.pop((src_parent_id, src_name), int(time.time() * 1000))
-                    self._zero_files[(dst_parent_id, dst_name)] = ts
-                    self._save_zero_files()
+                    overwrite_zero = (
+                        str(dst_existing["name"])
+                        if (dst_existing is not None and dst_existing.get("_zero"))
+                        else None
+                    )
+                    ts = self._move_zero(
+                        src_parent_id, src_name, dst_parent_id, dst_name, overwrite_name=overwrite_zero
+                    )
+                    moved_item = self._zero_item(dst_parent_id, dst_name, ts)
                 else:
                     item_id = str(src_item["id"])
                     if src_parent_id != dst_parent_id:
                         renamed_to_tmp = False
-                        if src_name != dst_name and src_name in dst_children:
+                        moved_to_dst = False
+                        dst_src_conflict = self._find_conflict(dst_children, src_name) if src_name != dst_name else None
+                        if dst_src_conflict is not None and dst_src_conflict is not bak_item:
                             tmp_name = f".wcmv-{uuid.uuid4().hex[:12]}"
                             await self.client.rename_item(item_id, tmp_name, is_dir=is_dir)
                             renamed_to_tmp = True
@@ -587,21 +1030,68 @@ class WoCloudWebDAV:
                                 file_ids=[] if is_dir else [item_id],
                                 dir_ids=[item_id] if is_dir else [],
                             )
-                        except Exception:
-                            if renamed_to_tmp:
+                            moved_to_dst = True
+                            if src_name != dst_name:
+                                await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
+                        except Exception as e:
+                            if isinstance(e, WoCloudAPIError) and e.code == "130012":
+                                self.invalidate_dir(dst_parent_id)
+                                self.invalidate_dir(src_parent_id)
+                            move_rolled_back = True
+                            if moved_to_dst and src_name != dst_name:
+                                try:
+                                    await self.client.move_items(
+                                        src_parent_id,
+                                        file_ids=[] if is_dir else [item_id],
+                                        dir_ids=[item_id] if is_dir else [],
+                                    )
+                                except Exception:
+                                    move_rolled_back = False
+                                    log.warning("Failed to roll back move for %s", item_id)
+                            if renamed_to_tmp and move_rolled_back:
                                 try:
                                     await self.client.rename_item(item_id, src_name, is_dir=is_dir)
                                 except Exception:
                                     log.warning("Failed to roll back temp rename for %s", item_id)
                             raise
-                        if src_name != dst_name:
-                            await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
                     elif src_name != dst_name:
-                        await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
-                return web.Response(status=204 if dst_existing else 201)
-            finally:
-                self.invalidate_dir(src_parent_id)
-                self.invalidate_dir(dst_parent_id)
+                        try:
+                            await self._rename_with_retry(item_id, dst_name, is_dir=is_dir)
+                        except WoCloudAPIError as e:
+                            if e.code == "130012":
+                                self.invalidate_dir(dst_parent_id)
+                            raise
+
+                    moved_item = dict(src_item)
+                    moved_item["name"] = dst_name
+            except Exception:
+                if bak_item is not None and bak_name is not None:
+                    try:
+                        await self._rename_with_retry(
+                            str(bak_item["id"]), str(bak_item.get("name") or dst_name), is_dir=bak_is_dir
+                        )
+                    except Exception:
+                        log.error("Failed to roll back destination backup %s", bak_name)
+                raise
+
+            if not src_item.get("_zero") and dst_existing is not None and dst_existing.get("_zero"):
+                try:
+                    self._pop_zero(dst_parent_id, str(dst_existing["name"]))
+                except Exception as e:
+                    log.warning("Move committed, but failed to prune zero marker %s: %s", dst_existing["name"], e)
+
+            if bak_item is not None:
+                try:
+                    await self._delete_item(dst_parent_id, bak_item)
+                except Exception as e:
+                    log.warning("Move committed, but failed to delete old %s: %s", bak_name, e)
+
+            self._cache_remove_locked(src_parent_id, src_name)
+            if dst_existing is not None and dst_existing.get("name") and dst_existing["name"] != dst_name:
+                self._cache_remove_locked(dst_parent_id, str(dst_existing["name"]))
+            self._cache_upsert_locked(dst_parent_id, dst_name, moved_item)
+
+            return web.Response(status=204 if (dst_existing or is_self_rename) else 201)
 
     async def dispatch(self, request: web.Request) -> web.StreamResponse:
         m = request.method.upper()
@@ -623,6 +1113,9 @@ class WoCloudWebDAV:
             return web.Response(status=405)
         except ValueError as e:
             return web.Response(status=400, text=str(e))
+        except WoCloudAPIError as e:
+            log.warning("Upstream API error on %s %s: %s", m, request.path, e)
+            return web.Response(status=e.http_status, text=str(e))
         except Exception:
             log.exception("WebDAV error on %s %s", m, request.path)
             return web.Response(status=502, text="upstream error")
@@ -635,7 +1128,7 @@ async def main() -> None:
     tmp_dir = Path(os.environ.get("WOCLOUD_DAV_TMPDIR", str(base_dir / "tmp")))
     zero_path = base_dir / "zero_files.json"
 
-    client = WoCloudClient()
+    client = WoCloudClient(session_path=base_dir / "session.json")
     if not client.access_token and not client.refresh_token:
         log.error("No session.json found; login first.")
         sys.exit(2)
@@ -653,17 +1146,14 @@ async def main() -> None:
     await runner.setup()
     site = web.TCPSite(runner, host, port)
     await site.start()
-    log.info("WoCloud WebDAV listening on http://%s:%d (tmp=%s)", host, port, tmp_dir)
+    log.info("WoCloud WebDAV listening on http://%s:%d", host, port)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
+    for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop_event.set)
-
-    try:
-        await stop_event.wait()
-    finally:
-        await runner.cleanup()
+    await stop_event.wait()
+    await runner.cleanup()
 
 
 if __name__ == "__main__":

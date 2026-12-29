@@ -4,5 +4,9 @@ __pycache__/
 *.pyo
 session.json
 zero_files.json
+rclone.conf
+wocloud.conf
+*.conf
+!deploy/rclone.conf.example
 tmp/
 .env

@@ -10,6 +10,9 @@ Group=wocloud
 WorkingDirectory=/opt/wocloud-webdav
 Environment=PYTHONUNBUFFERED=1
 Environment=WOCLOUD_STATE_DIR=/var/lib/wocloud-webdav
+StateDirectory=wocloud-webdav
+StateDirectoryMode=0700
+UMask=0077
 ExecStart=/opt/wocloud-webdav/.venv/bin/python /opt/wocloud-webdav/webdav_server.py
 Restart=on-failure
 RestartSec=5
