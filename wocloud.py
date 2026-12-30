@@ -30,7 +30,7 @@ AES_IV = b"wNSOYIB1k1DjY5lA"
 PC_VERSION = "2.8.16"
 PC_OS = "win"
 
-# Aligned with official client upload2C defaults: 8 MiB chunks, 3 concurrent parts
+# 8 MiB chunks, 3 concurrent parts (official client uses 16 MiB x 3)
 CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB
 UPLOAD_CONCURRENCY = 3
 MAX_UPLOAD_PART_ATTEMPTS = 3
@@ -64,10 +64,12 @@ def _map_code_to_http(code: str) -> int:
         return 401  # Unauthorized / expired session
     if code == "2001":
         return 507  # Insufficient Storage
-    if code == "130012":
-        return 409  # Name conflict / already exists
+    if code in ("130007", "130012", "130027", "5056", "5057"):
+        return 409  # Name/state conflict / non-empty constraint / already exists
     if code in ("1009", "4444"):
         return 400  # Invalid name / length / sensitive-word rejected
+    if code in ("500010001", "500010006", "500010007", "500010008"):
+        return 423  # Locked / temporarily busy
     return 502
 
 
@@ -133,7 +135,7 @@ def _extract_upload_item(res: dict[str, Any], name: str, file_size: int, parent_
     data = res.get("data") or res.get("DATA")
     if not isinstance(data, dict):
         return None
-    item_id = data.get("id") or data.get("fileId")
+    item_id = data.get("id") or data.get("fileId") or data.get("wcFileId")
     fid = data.get("fid")
     if not item_id or not fid:
         return None
@@ -144,6 +146,7 @@ def _extract_upload_item(res: dict[str, Any], name: str, file_size: int, parent_
         "name": str(data.get("fileName") or data.get("name") or name),
         "size": int(data.get("fileSize") or file_size),
         "type": 1,
+        "fileVersion": data.get("fileVersion") or 1,
         "parentDirectoryId": str(parent_id),
         "modifyTime": data.get("modifyTime") or now_ms,
         "createTime": data.get("createTime") or now_ms,
@@ -443,32 +446,54 @@ class WoCloudClient:
 
         raise RuntimeError(f"wohome_dispatch {key} exhausted retries")
 
-    async def post_json(self, path: str, body: dict[str, Any], _retry: bool = True) -> dict[str, Any]:
-        token = await self._ensure_token()
+    async def post_json(
+        self, path: str, body: dict[str, Any], _retry: bool = True, idempotent: bool = False
+    ) -> dict[str, Any]:
+        max_attempts = MAX_READ_ATTEMPTS if idempotent else 1
         s = await self.http()
-        need_refresh = False
-        async with s.post(
-            f"{BASE_API}{path}",
-            json=body,
-            headers=self._base_headers(token),
-            timeout=API_TIMEOUT,
-        ) as resp:
-            if resp.status == 401 and _retry:
-                need_refresh = True
-            elif resp.status >= 400:
-                raise RuntimeError(f"post_json {path} HTTP {resp.status}")
-            else:
-                data = await resp.json(content_type=None)
-        if need_refresh and await self.refresh_access_token(failed_token=token):
-            return await self.post_json(path, body, _retry=False)
-        if need_refresh:
-            raise RuntimeError(f"post_json {path} HTTP 401 after refresh")
+        for attempt in range(max_attempts):
+            token = await self._ensure_token()
+            need_refresh = False
+            retry_after: Optional[str] = None
+            data: Any = None
+            try:
+                async with s.post(
+                    f"{BASE_API}{path}",
+                    json=body,
+                    headers=self._base_headers(token),
+                    timeout=API_TIMEOUT,
+                ) as resp:
+                    if resp.status == 401 and _retry:
+                        need_refresh = True
+                    elif resp.status in TRANSIENT_HTTP_STATUSES and attempt + 1 < max_attempts:
+                        retry_after = resp.headers.get("Retry-After")
+                    elif resp.status >= 400:
+                        raise RuntimeError(f"post_json {path} HTTP {resp.status}")
+                    else:
+                        data = await resp.json(content_type=None)
+            except (aiohttp.ClientError, aiohttp.ContentTypeError, asyncio.TimeoutError, json.JSONDecodeError):
+                if attempt + 1 >= max_attempts:
+                    raise
+                await asyncio.sleep(_retry_delay(attempt))
+                continue
 
-        meta = data.get("meta", {})
-        if str(meta.get("code")) == "1001" and _retry:
-            if await self.refresh_access_token(failed_token=token):
-                return await self.post_json(path, body, _retry=False)
-        return data
+            if need_refresh:
+                if await self.refresh_access_token(failed_token=token):
+                    return await self.post_json(path, body, _retry=False, idempotent=idempotent)
+                raise RuntimeError(f"post_json {path} HTTP 401 after refresh")
+
+            if data is not None:
+                if not isinstance(data, dict):
+                    raise RuntimeError(f"post_json {path} returned unexpected payload")
+                meta = data.get("meta")
+                if isinstance(meta, dict) and str(meta.get("code")) == "1001" and _retry:
+                    if await self.refresh_access_token(failed_token=token):
+                        return await self.post_json(path, body, _retry=False, idempotent=idempotent)
+                return data
+
+            await asyncio.sleep(_retry_delay(attempt, retry_after))
+
+        raise RuntimeError(f"post_json {path} exhausted retries")
 
     async def list_dir_page(
         self,
@@ -548,13 +573,41 @@ class WoCloudClient:
                     d_item = dict(item)
                     d_item["type"] = 0
                     dirs.append(d_item)
+            # QueryAllFiles returns both dirs (type=0) and files (type=1) inside DATA.files
             for idx, item in enumerate(batch_files):
-                iid = str(item.get("id") or item.get("fid") or f"file:{item.get('name', '')}:{page}:{idx}")
-                if iid not in seen_file_ids:
-                    seen_file_ids.add(iid)
-                    files.append(item)
+                if item.get("type") == 0:
+                    iid = str(item.get("id") or f"dir:{item.get('name', '')}:{page}:{idx}")
+                    if iid not in seen_dir_ids:
+                        seen_dir_ids.add(iid)
+                        dirs.append(dict(item))
+                else:
+                    iid = str(item.get("id") or item.get("fid") or f"file:{item.get('name', '')}:{page}:{idx}")
+                    if iid not in seen_file_ids:
+                        seen_file_ids.add(iid)
+                        files.append(item)
             page += 1
         return {"dirs": dirs, "files": files}
+
+    async def get_item_detail(self, item_id: str, is_dir: bool = False) -> Optional[dict[str, Any]]:
+        res = await self.wohome_dispatch(
+            "QueryMappedDiskFileById",
+            {"id": str(item_id), "type": 0 if is_dir else 1},
+            idempotent=True,
+        )
+        rsp = res.get("RSP", {})
+        if str(rsp.get("RSP_CODE", "")) != "0000":
+            return None
+        data = rsp.get("DATA")
+        return dict(data) if isinstance(data, dict) else None
+
+    async def get_storage_info(self) -> dict[str, Any]:
+        res = await self.post_json("/api/bff/member/info/card/storage", {}, idempotent=True)
+        meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+        if str(meta.get("code", "")) != "200":
+            code = str(meta.get("code", ""))
+            raise WoCloudAPIError("storage", code, str(meta.get("message", "")), _map_code_to_http(code))
+        result = res.get("result")
+        return dict(result) if isinstance(result, dict) else {}
 
     async def create_dir(self, parent_id: str, name: str, space_type: str = "0") -> str:
         res = await self.wohome_dispatch(
@@ -564,6 +617,7 @@ class WoCloudClient:
                 "parentDirectoryId": str(parent_id),
                 "directoryName": name,
                 "deviceNo": self.device_no,
+                "clientType": 1,
             },
         )
         rsp = res.get("RSP", {})
@@ -587,24 +641,68 @@ class WoCloudClient:
             raise RuntimeError("GetDownloadUrlV2 returned empty downloadUrl")
         return items[0]["downloadUrl"]
 
+    async def _run_batch_task(self, op: str, body: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(3):
+            res = await self.post_json("/wohome/pass/file/batch/createTask", body)
+            meta = res.get("meta") if isinstance(res.get("meta"), dict) else {}
+            code = str(meta.get("code", ""))
+            msg = str(meta.get("message") or meta.get("msg") or "")
+            if code == "500010006" and attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            if code != "200":
+                raise WoCloudAPIError(op, code, msg, _map_code_to_http(code))
+            result = res.get("result")
+            if isinstance(result, dict) and result.get("success") is False:
+                raise WoCloudAPIError(op, "task_failed", str(result.get("failMessage") or msg), 502)
+            return res
+        raise RuntimeError(f"{op} exhausted retries")
+
     async def delete_items(
         self, file_ids: list[str] | None = None, dir_ids: list[str] | None = None, space_type: str = "0"
     ) -> dict[str, Any]:
-        res = await self.post_json(
-            "/wohome/pass/file/batch/createTask",
-            {
-                "taskType": "DELETE",
-                "sourceSpaceType": space_type,
-                "sourceFileIds": file_ids or [],
-                "sourceDirectoryIds": dir_ids or [],
-                "deviceNo": self.device_no,
-            },
+        body: dict[str, Any] = {
+            "taskType": "DELETE",
+            "sourceSpaceType": space_type,
+            "targetSpaceType": space_type,
+            "sourceFileIds": file_ids or [],
+            "sourceDirectoryIds": dir_ids or [],
+            "targetDirectoryId": "",
+            "targetFamilyId": "",
+            "sourceFamilyId": "",
+            "deviceNo": self.device_no,
+        }
+        return await self._run_batch_task("delete_items", body)
+
+    async def purge_recycle_items(self, item_ids: set[str]) -> int:
+        """Best-effort permanent purge from WoCloud recycle bin by original item IDs."""
+        if not item_ids:
+            return 0
+        target_ids = {str(x) for x in item_ids}
+        res = await self.wohome_dispatch(
+            "QueryRecycleData",
+            {"pageNo": 1, "pageSize": 50, "sortRule": 0},
+            idempotent=True,
         )
-        meta = res.get("meta", {})
-        if str(meta.get("code")) != "200":
-            code = str(meta.get("code", ""))
-            raise WoCloudAPIError("delete_items", code, str(meta.get("msg", "")), _map_code_to_http(code))
-        return res
+        rsp = res.get("RSP", {})
+        if str(rsp.get("RSP_CODE", "")) != "0000":
+            return 0
+        data = rsp.get("DATA") or []
+        delete_nos = [
+            str(entry["deleteNo"])
+            for entry in data
+            if isinstance(entry, dict)
+            and str(entry.get("id", "")) in target_ids
+            and entry.get("deleteNo")
+        ]
+        if not delete_nos:
+            return 0
+        del_res = await self.wohome_dispatch("DeleteRecycleData", {"deleteNos": delete_nos})
+        del_rsp = del_res.get("RSP", {})
+        if str(del_rsp.get("RSP_CODE", "")) != "0000":
+            log.warning("DeleteRecycleData returned %s", del_rsp.get("RSP_CODE"))
+            return 0
+        return len(delete_nos)
 
     async def move_items(
         self,
@@ -613,45 +711,45 @@ class WoCloudClient:
         dir_ids: list[str] | None = None,
         space_type: str = "0",
     ) -> dict[str, Any]:
-        res = await self.post_json(
-            "/wohome/pass/file/batch/createTask",
-            {
-                "taskType": "MOVE",
-                "sourceSpaceType": space_type,
-                "targetSpaceType": space_type,
-                "sourceFileIds": file_ids or [],
-                "sourceDirectoryIds": dir_ids or [],
-                "targetDirectoryId": str(target_dir_id),
-                "targetFamilyId": "",
-                "sourceFamilyId": "",
-                "deviceNo": self.device_no,
-            },
-        )
-        meta = res.get("meta", {})
-        if str(meta.get("code")) != "200":
-            code = str(meta.get("code", ""))
-            raise WoCloudAPIError("move_items", code, str(meta.get("msg", "")), _map_code_to_http(code))
-        return res
+        body: dict[str, Any] = {
+            "taskType": "MOVE",
+            "sourceSpaceType": space_type,
+            "targetSpaceType": space_type,
+            "sourceFileIds": file_ids or [],
+            "sourceDirectoryIds": dir_ids or [],
+            "targetDirectoryId": str(target_dir_id),
+            "targetFamilyId": "",
+            "sourceFamilyId": "",
+            "deviceNo": self.device_no,
+        }
+        return await self._run_batch_task("move_items", body)
 
     async def rename_item(
         self, item_id: str, new_name: str, is_dir: bool, space_type: str = "0"
     ) -> dict[str, Any]:
-        res = await self.wohome_dispatch(
-            "RenameFileOrDirectory",
-            {
-                "type": 0 if is_dir else 1,
-                "id": str(item_id),
-                "name": new_name,
-                "spaceType": space_type,
-            },
-        )
-        rsp = res.get("RSP", {})
-        code = str(rsp.get("RSP_CODE", ""))
-        if code != "0000":
-            raise WoCloudAPIError(
-                "RenameFileOrDirectory", code, str(rsp.get("RSP_DESC", "")), _map_code_to_http(code)
+        for attempt in range(3):
+            res = await self.wohome_dispatch(
+                "RenameFileOrDirectory",
+                {
+                    "type": 0 if is_dir else 1,
+                    "id": str(item_id),
+                    "name": new_name,
+                    "spaceType": space_type,
+                    "deviceNo": self.device_no,
+                    "clientType": 1,
+                },
             )
-        return res
+            rsp = res.get("RSP", {})
+            code = str(rsp.get("RSP_CODE", ""))
+            if code == "500010006" and attempt < 2:
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            if code != "0000":
+                raise WoCloudAPIError(
+                    "RenameFileOrDirectory", code, str(rsp.get("RSP_DESC", "")), _map_code_to_http(code)
+                )
+            return res
+        raise RuntimeError("RenameFileOrDirectory exhausted retries")
 
     async def _upload_part(
         self,

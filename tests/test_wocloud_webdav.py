@@ -24,6 +24,8 @@ class FakeWoCloudClient:
         self.next_id = 100
         self.dirs: dict[str, dict[str, dict]] = {"0": {}}
         self.contents: dict[str, bytes] = {}
+        self.recycle: dict[str, dict] = {}
+        self.purged_ids: list[str] = []
         self.list_dir_calls = 0
         self.find_recent_calls = 0
         self.rename_calls: list[tuple[str, str, bool]] = []
@@ -64,9 +66,9 @@ class FakeWoCloudClient:
             raise WoCloudAPIError("CreateDirectory", "4444", "sensitive", 400)
         parent_id = str(parent_id)
         bucket = self.dirs.setdefault(parent_id, {})
-        for existing in bucket:
-            if existing.casefold() == name.casefold():
-                raise WoCloudAPIError("CreateDirectory", "130012", "exists", 409)
+        # Live CreateDirectory is case-sensitive and returns 130007 on exact-case match
+        if name in bucket:
+            raise WoCloudAPIError("CreateDirectory", "130007", "exists", 409)
         nid = self._alloc_id()
         bucket[name] = {"id": nid, "name": name, "type": 0, "size": 0, "modifyTime": "20261229120000"}
         self.dirs[nid] = {}
@@ -139,9 +141,27 @@ class FakeWoCloudClient:
         for iid in file_ids + dir_ids:
             found = self._find_by_id(iid)
             if found:
-                pid, name, _ = found
+                pid, name, item = found
                 del self.dirs[pid][name]
+                self.recycle[iid] = dict(item)
         return {"meta": {"code": "200"}}
+
+    async def purge_recycle_items(self, item_ids: set[str]) -> int:
+        purged = 0
+        for iid in list(item_ids):
+            if str(iid) in self.recycle:
+                self.recycle.pop(str(iid), None)
+                self.purged_ids.append(str(iid))
+                purged += 1
+        return purged
+
+    async def get_item_detail(self, item_id: str, is_dir: bool = False) -> dict | None:
+        found = self._find_by_id(item_id)
+        return dict(found[2]) if found else None
+
+    async def get_storage_info(self) -> dict:
+        used = sum(len(v) for v in self.contents.values())
+        return {"usedSpace": used, "allSpace": 10 * 1024 * 1024 * 1024}
 
     async def move_items(self, target_dir_id: str, file_ids=None, dir_ids=None, space_type: str = "0") -> dict:
         target_dir_id = str(target_dir_id)
@@ -240,11 +260,19 @@ class WebDAVTests(AioHTTPTestCase):
             "size": 3,
             "type": 1,
         }
-        # Upload "abc.txt" (case-insensitive conflict -> 130012 -> refresh -> atomic swap)
-        resp = await self.client.put("/abc.txt", data=b"new-data")
+        # Stale cache direct upload2C overwrites case-insensitively & preserves server casing
+        with mock.patch.object(self.fake, "return_upload_item", True):
+            resp = await self.client.put("/abc.txt", data=b"new-data")
         self.assertEqual(resp.status, 204)
+        self.assertIn("Abc.txt", self.fake.dirs["0"])
+        self.assertEqual(self.fake.dirs["0"]["Abc.txt"]["fileVersion"], "2")
+
+        # Subsequent cached overwrite uses .wctmp/.wcbak swap, renames to requested case, and purges trash
+        resp2 = await self.client.put("/abc.txt", data=b"v3-renamed")
+        self.assertEqual(resp2.status, 204)
         self.assertIn("abc.txt", self.fake.dirs["0"])
         self.assertNotIn("Abc.txt", self.fake.dirs["0"])
+        self.assertEqual(self.fake.recycle, {})
 
     async def test_zero_byte_file_lifecycle_and_save_error_propagation(self):
         resp = await self.client.put("/empty.txt", data=b"")
@@ -649,9 +677,10 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
                 async with sess.request("MKCOL", f"{base}/ucCI_a_dir") as r:
                     self.assertEqual(r.status, 400)
 
-                # PUT creates natively via direct upload2C fallback (stored under exact filename)
+                # PUT creates natively via direct upload2C (0 rename/delete RPCs, exact filename)
                 async with sess.put(f"{base}/{bad_file}", data=b"v1-direct") as r:
                     self.assertEqual(r.status, 201)
+                self.assertEqual(fake.rename_calls, [])
                 self.assertIn(bad_file, fake.dirs["0"])
                 self.assertEqual(len(fake.dirs["0"]), 1)
                 self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v1-direct")
@@ -659,28 +688,117 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r.status, 200)
                     self.assertEqual(r.headers["Content-Length"], "9")
 
-                # Overwrite PUT keeps .wcbak-* safe during fallback, cleans it up after direct upload2C, leaves zero tmps
+                # Overwrite PUT hits 4444 on rename, cleans up tmps/recycle, and remembers 4444 for future overwrites
                 async with sess.put(f"{base}/{bad_file}", data=b"v2-updated") as r:
                     self.assertEqual(r.status, 204)
                 self.assertEqual(list(fake.dirs["0"].keys()), [bad_file])
+                self.assertEqual(fake.recycle, {})
                 self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v2-updated")
                 async with sess.head(f"{base}/{bad_file}") as r:
                     self.assertEqual(r.status, 200)
                     self.assertEqual(r.headers["Content-Length"], "10")
 
-                # Cache invalidation + PROPFIND lists exact native name
+                # Repeat overwrite goes straight to upload2C without touching RenameFileOrDirectory
+                renames_before = len(fake.rename_calls)
+                async with sess.put(f"{base}/{bad_file}", data=b"v2b-direct") as r:
+                    self.assertEqual(r.status, 204)
+                self.assertEqual(len(fake.rename_calls), renames_before)
+                self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v2b-direct")
+
+                # Cache invalidation + PROPFIND lists exact native name & root quota properties
                 dav.invalidate_dir("0")
                 async with sess.request("PROPFIND", f"{base}/", headers={"Depth": "1"}) as r:
                     self.assertEqual(r.status, 207)
                     txt = await r.text()
                     self.assertIn(bad_file, txt)
+                    self.assertIn("quota-used-bytes", txt)
+                    self.assertIn("quota-available-bytes", txt)
 
                 # Zero-byte overwrite followed by non-zero overwrite on 4444 name
                 async with sess.put(f"{base}/{bad_file}", data=b"") as r:
                     self.assertEqual(r.status, 204)
+                self.assertEqual(fake.recycle, {})
                 async with sess.put(f"{base}/{bad_file}", data=b"v3-after-zero") as r:
                     self.assertEqual(r.status, 204)
                 self.assertEqual(fake.contents[fake.dirs["0"][bad_file]["fid"]], b"v3-after-zero")
+
+    async def test_mkcol_130007_stale_cache_and_client_batch_task_parity(self):
+        fake = FakeWoCloudClient()
+        with tempfile.TemporaryDirectory() as td:
+            dav = WoCloudWebDAV(
+                fake,  # type: ignore[arg-type]
+                tmp_dir=Path(td) / "tmp",
+                zero_path=Path(td) / "zero.json",
+                cache_ttl=60.0,
+            )
+            app = web.Application(client_max_size=0)
+            app.router.add_route("*", "/{tail:.*}", dav.dispatch)
+            async with TestServer(app) as srv, aiohttp.ClientSession() as sess:
+                base = str(srv.make_url("")).rstrip("/")
+                # Prime empty root cache, then inject external dir to force 130007
+                async with sess.request("PROPFIND", f"{base}/", headers={"Depth": "1"}) as r:
+                    self.assertEqual(r.status, 207)
+                fake.dirs["0"]["extdir"] = {"id": "999", "name": "extdir", "type": 0, "size": 0}
+                fake.dirs["999"] = {}
+                async with sess.request("MKCOL", f"{base}/extdir") as r:
+                    self.assertEqual(r.status, 405)
+
+            # Verify client list_dir splits type==0 out of DATA.files and batch createTask omits clientType/notEmptyDir & retries 500010006
+            with tempfile.TemporaryDirectory() as ctd:
+                session_path = Path(ctd) / "session.json"
+                session_path.write_text(json.dumps({"access_token": "tok_client_1234567890"}))
+                task_bodies: list[dict] = []
+                attempts = 0
+
+                async def handle_task(request: web.Request) -> web.Response:
+                    nonlocal attempts
+                    attempts += 1
+                    task_bodies.append(await request.json())
+                    if attempts == 1:
+                        return web.json_response({"meta": {"code": "500010006", "message": "busy"}})
+                    return web.json_response({"meta": {"code": "200"}, "result": {"success": True}})
+
+                async def handle_disp(request: web.Request) -> web.Response:
+                    return web.json_response({
+                        "RSP": {
+                            "RSP_CODE": "0000",
+                            "DATA": {
+                                "files": [
+                                    {"id": "d1", "name": "Sub", "type": 0},
+                                    {"id": "f1", "fid": "ff1", "name": "Doc.pdf", "type": 1, "size": 5},
+                                ]
+                            },
+                        }
+                    })
+
+                capp = web.Application()
+                capp.router.add_post("/wohome/pass/file/batch/createTask", handle_task)
+                capp.router.add_post("/wohome/dispatcher", handle_disp)
+                async with TestServer(capp) as csrv:
+                    client = WoCloudClient(session_path=session_path)
+                    try:
+                        with mock.patch.object(wocloud, "BASE_API", str(csrv.make_url("")).rstrip("/")):
+                            await client.delete_items(dir_ids=["d1"])
+                            listing = await client.list_dir("0")
+                    finally:
+                        await client.close()
+
+                self.assertEqual(attempts, 2)
+                self.assertNotIn("notEmptyDir", task_bodies[0])
+                self.assertNotIn("clientType", task_bodies[0])
+                self.assertEqual(wocloud._map_code_to_http("5056"), 409)
+                self.assertEqual([x["id"] for x in listing["dirs"]], ["d1"])
+                self.assertEqual([x["id"] for x in listing["files"]], ["f1"])
+
+                extracted = wocloud._extract_upload_item(
+                    {"code": "0000", "data": {"fid": "F1", "fileVersion": "2", "wcFileId": "W1"}},
+                    "x.bin",
+                    12,
+                    "0",
+                )
+                self.assertIsNotNone(extracted)
+                self.assertEqual(extracted["id"], "W1")
+                self.assertEqual(extracted["fileVersion"], "2")
 
 
 if __name__ == "__main__":

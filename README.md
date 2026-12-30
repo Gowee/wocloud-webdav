@@ -6,18 +6,19 @@ A lightweight local WebDAV bridge for China Unicom WoCloud (联通云盘) using 
 
 Compared to the Web SPA (`pan.wo.cn`), the PC desktop client protocol provides:
 - **Persistent sessions with silent refresh**: `AppRefreshToken` rotates `access_token` and `refresh_token` automatically on `1001` / `401` (the Web SPA has no refresh token).
-- **No 500 MB Web upload cap**: `tjupload.pan.wo.cn/openapi/client/upload2C` supports 8 MiB 3-way concurrent chunked uploads (up to 4 GB per file).
+- **Large chunked uploads**: `tjupload.pan.wo.cn/openapi/client/upload2C` supports parallel chunked uploads (`8 MiB x 3`, well above the Web upload cap; maximum file size depends on account tier).
 - **Range-capable download URLs**: `GetDownloadUrlV2` returns direct URLs supporting HTTP `206 Partial Content` for seeking and `rclone` VFS chunked reads.
 
 ## Features
 
 - **Singleflight token refresh** with atomic `0600` `session.json` persistence.
-- **Safe `PUT` overwrites**: uploads to a short collision-free temporary name (`.wctmp-...`) outside the directory lock, swaps existing targets via `.wcbak-...` with rollback on failure, hides temp names from `PROPFIND`, and updates the directory cache in place.
-- **Zero-byte file support**: WoCloud `upload2C` rejects 0-byte uploads; `webdav_server.py` persists 0-byte placeholders locally in `zero_files.json`.
+- **Hybrid `PUT` + recycle-bin purge**: new files upload directly via `upload2C` (no extra temp files or renames, natively bypassing `4444`); overwrites swap through `.wctmp-...`/`.wcbak-...` with rollback on failure and purge replaced items via `DeleteRecycleData` so old versions/backups don't consume storage quota.
+- **Quota reporting**: `PROPFIND` exposes RFC 4331 `quota-used-bytes` / `quota-available-bytes` from `/api/bff/member/info/card/storage`.
+- **Zero-byte file support**: WoCloud `upload2C` rejects 0-byte uploads; `webdav_server.py` persists 0-byte placeholders locally in `zero_files.json` (back up alongside `rclone.conf`).
 - **Correct timestamps**: parses WoCloud's `YYYYMMDDHHMMSS` (UTC+8) timestamps into RFC 1123 GMT dates.
 - **Streamed `GET`/`HEAD` proxy**: forwards `Range` requests with `Accept-Encoding: identity` to avoid CDN compression/offset mismatches.
 - **Dual-view ready**: mount `wocloud-dav:` (plain) and `wocloud-crypt:` (encrypted subfolder) simultaneously against one WebDAV instance.
-- **Automatic `4444` sensitive-word bypass**: WoCloud's `RenameFileOrDirectory` censor filter (`RSP_CODE 4444`) can falsely reject arbitrary filenames (including random `base64` crypt names), whereas `upload2C` skips that check and natively versions conflicts in place. On `4444`, `PUT` automatically falls back to direct `upload2C` with the target filename—zero custom prefixes, preserving full native offline `rclone copy --crypt-remote` compatibility.
+- **Automatic `4444` sensitive-word handling**: `upload2C` natively skips `RenameFileOrDirectory`'s `RSP_CODE 4444` censor filter, preserving 100% native filenames for offline `rclone copy --crypt-remote` decryption (`CreateDirectory` still rejects `4444` names with HTTP `400`).
 
 ## Quick Start
 

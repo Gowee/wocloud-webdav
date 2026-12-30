@@ -1,7 +1,7 @@
 [Unit]
 Description=WoCloud Local WebDAV Bridge
 After=network-online.target
-Wants=network-online.target wocloud-mount.service wocloud-mount-plain.service
+Wants=network-online.target
 
 [Service]
 Type=simple

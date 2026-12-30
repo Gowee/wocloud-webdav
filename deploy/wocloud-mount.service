@@ -17,8 +17,8 @@ ExecStart=/usr/bin/rclone mount wocloud-crypt: /mnt/wocloud-crypt \
   --allow-other \
   --vfs-cache-mode full \
   --vfs-cache-max-size 4G \
-  --vfs-write-back 2s \
-  --dir-cache-time 30s \
+  --vfs-write-back 15s \
+  --dir-cache-time 60s \
   --vfs-read-chunk-size 16M \
   --timeout 30m
 ExecStopPost=-/usr/bin/fusermount3 -uz /mnt/wocloud-crypt
