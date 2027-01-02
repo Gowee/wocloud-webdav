@@ -33,14 +33,14 @@ PC_OS = "win"
 # 8 MiB chunks, 3 concurrent parts (official client uses 16 MiB x 3)
 CHUNK_SIZE = 8 * 1024 * 1024  # 8 MiB
 UPLOAD_CONCURRENCY = 3
-MAX_UPLOAD_PART_ATTEMPTS = 3
+MAX_UPLOAD_PART_ATTEMPTS = 4
 MAX_READ_ATTEMPTS = 3
 
 API_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=15)
 UPLOAD_CHUNK_TIMEOUT = aiohttp.ClientTimeout(total=600, connect=30, sock_read=120)
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=30, sock_connect=30, sock_read=120)
 
-TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 502, 503, 504})
+TRANSIENT_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 PERMANENT_UPLOAD_HTTP_STATUSES = frozenset({400, 403, 404, 413, 415, 501})
 
 
@@ -810,6 +810,14 @@ class WoCloudClient:
                         raise RuntimeError(f"upload2C HTTP {resp.status} at part {idx + 1}/{total_part}")
                     elif resp.status in TRANSIENT_HTTP_STATUSES and attempt + 1 < MAX_UPLOAD_PART_ATTEMPTS:
                         retry_after = resp.headers.get("Retry-After")
+                        log.warning(
+                            "Transient upload2C HTTP %s at part %d/%d (attempt %d/%d); retrying",
+                            resp.status,
+                            idx + 1,
+                            total_part,
+                            attempt + 1,
+                            MAX_UPLOAD_PART_ATTEMPTS,
+                        )
                     elif resp.status >= 400:
                         raise RuntimeError(f"upload2C HTTP {resp.status} at part {idx + 1}/{total_part}")
                     else:
@@ -826,9 +834,17 @@ class WoCloudClient:
                             )
                         else:
                             return part_res
-            except (aiohttp.ClientError, aiohttp.ContentTypeError, asyncio.TimeoutError, json.JSONDecodeError):
+            except (aiohttp.ClientError, aiohttp.ContentTypeError, asyncio.TimeoutError, json.JSONDecodeError) as e:
                 if attempt + 1 >= MAX_UPLOAD_PART_ATTEMPTS:
                     raise
+                log.warning(
+                    "Transient upload2C error (%s) at part %d/%d (attempt %d/%d); retrying",
+                    type(e).__name__,
+                    idx + 1,
+                    total_part,
+                    attempt + 1,
+                    MAX_UPLOAD_PART_ATTEMPTS,
+                )
                 await asyncio.sleep(_retry_delay(attempt))
                 continue
 

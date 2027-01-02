@@ -509,6 +509,62 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
             # Only part 2 retried (1001 -> refresh, 503 -> retry, 0000), parts 1 and 3 ran once each
             self.assertEqual(sorted(p[0] for p in received_parts), [1, 2, 2, 2, 3])
 
+    async def test_http_500_retries_on_upload_and_idempotent_calls_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            session_path = td_path / "session.json"
+            session_path.write_text(json.dumps({"access_token": "tok_500_test_1234567890"}))
+            payload_file = td_path / "small.bin"
+            payload_file.write_bytes(b"hello500")
+
+            up_calls = 0
+            disp_calls = 0
+            post_calls = 0
+
+            async def handle_upload(request: web.Request) -> web.Response:
+                nonlocal up_calls
+                up_calls += 1
+                if up_calls <= 2:
+                    return web.Response(status=500, text="transient upstream 500")
+                return web.json_response({"code": "0000", "data": {"id": "501", "fid": "fid-501"}})
+
+            async def handle_disp(request: web.Request) -> web.Response:
+                nonlocal disp_calls
+                disp_calls += 1
+                if disp_calls == 1:
+                    return web.Response(status=500, text="transient disp 500")
+                return web.json_response({"RSP": {"RSP_CODE": "0000", "DATA": {"files": []}}})
+
+            async def handle_post(request: web.Request) -> web.Response:
+                nonlocal post_calls
+                post_calls += 1
+                return web.Response(status=500, text="mutating 500")
+
+            app = web.Application()
+            app.router.add_post("/openapi/client/upload2C", handle_upload)
+            app.router.add_post("/wohome/dispatcher", handle_disp)
+            app.router.add_post("/mutating", handle_post)
+            async with TestServer(app) as srv:
+                client = WoCloudClient(session_path=session_path)
+                try:
+                    with (
+                        mock.patch.object(wocloud, "UPLOAD_URL", str(srv.make_url("/openapi/client/upload2C"))),
+                        mock.patch.object(wocloud, "BASE_API", str(srv.make_url("")).rstrip("/")),
+                    ):
+                        res = await client.upload_file(payload_file, "42", remote_name="ok.bin")
+                        self.assertEqual(res["_item"]["id"], "501")
+                        self.assertEqual(up_calls, 3)
+
+                        listing = await client.list_dir("42")
+                        self.assertEqual(listing["files"], [])
+                        self.assertEqual(disp_calls, 2)
+
+                        with self.assertRaisesRegex(RuntimeError, "HTTP 500"):
+                            await client.post_json("/mutating", {"x": 1}, idempotent=False)
+                        self.assertEqual(post_calls, 1)
+                finally:
+                    await client.close()
+
     async def test_list_dir_stable_pagination_does_not_stop_on_duplicates(self):
         with tempfile.TemporaryDirectory() as td:
             session_path = Path(td) / "session.json"
