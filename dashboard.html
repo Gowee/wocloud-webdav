@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WoCloud WebDAV Status</title>
+<style>
+  :root{--bg:#0f1419;--card:#171e26;--border:#28333f;--text:#e6edf3;--muted:#8b9bb0;--ok:#3fb950;--warn:#d29922;--err:#f85149;--accent:#58a6ff;}
+  *{box-sizing:border-box}
+  body{margin:0;padding:18px;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:16px}
+  h1{margin:0;font-size:18px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--ok);display:inline-block}
+  .dot.err{background:var(--err)}
+  .controls{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  button{background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 11px;cursor:pointer;font-size:12px}
+  button:hover{border-color:var(--accent)}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:16px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px}
+  .label{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:6px}
+  .val{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+  .sub{font-size:12px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums}
+  .bar{height:7px;background:#242e38;border-radius:999px;overflow:hidden;margin-top:8px}
+  .bar>div{height:100%;background:var(--accent);transition:width .25s}
+  section{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:14px}
+  section h2{margin:0 0 10px;font-size:13px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+  table{width:100%;border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+  th{color:var(--muted);font-weight:500}
+  td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}
+  .pills{display:flex;gap:8px;flex-wrap:wrap}
+  .pill{background:#11171d;border:1px solid var(--border);border-radius:999px;padding:3px 9px;font-size:12px;font-variant-numeric:tabular-nums}
+  .tag{display:inline-block;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600}
+  .tag.info{background:#17324d;color:#79c0ff}.tag.warn{background:#3a2b0d;color:#e3b341}.tag.error{background:#43191b;color:#ff7b72}
+  .empty{color:var(--muted);font-size:12px;padding:6px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1><span id="dot" class="dot"></span>WoCloud WebDAV Bridge <span id="uptime" class="sub"></span></h1>
+  <div class="controls">
+    <span id="updated" class="sub">connecting...</span>
+    <button id="toggleBtn" type="button">Pause</button>
+    <button id="refreshBtn" type="button">Refresh</button>
+    <button id="flushBtn" type="button">Flush Cache</button>
+  </div>
+</header>
+<div class="grid">
+  <div class="card"><div class="label">Quota</div><div id="quotaVal" class="val">-</div><div id="quotaSub" class="sub">-</div><div class="bar"><div id="quotaBar" style="width:0%"></div></div></div>
+  <div class="card"><div class="label">Throughput</div><div id="bytesVal" class="val">-</div><div id="bytesSub" class="sub">-</div></div>
+  <div class="card"><div class="label">Auth &amp; API</div><div id="authVal" class="val">-</div><div id="authSub" class="sub">-</div></div>
+  <div class="card"><div class="label">Caches &amp; State</div><div id="cacheVal" class="val">-</div><div id="cacheSub" class="sub">-</div></div>
+</div>
+<section><h2>Active upload2C Transfers</h2><div id="uploadsBox"></div></section>
+<section><h2>Active WebDAV Requests</h2><div id="reqsBox"></div></section>
+<section><h2>Method &amp; Error Counters</h2><div id="countsBox" class="pills"></div></section>
+<section><h2>Recent Events</h2><div id="eventsBox"></div></section>
+<script>
+const $=id=>document.getElementById(id);
+let paused=false;
+function fmtBytes(n){if(n==null)return"-";const u=["B","KiB","MiB","GiB","TiB"];let i=0,v=Number(n);while(v>=1024&&i<u.length-1){v/=1024;i++}return (i===0?v:v.toFixed(i>2?2:1))+" "+u[i];}
+function fmtDur(s){s=Math.floor(Number(s)||0);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60),sec=s%60;return (d?d+"d ":"")+(h?h+"h ":"")+m+"m "+sec+"s";}
+function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!==undefined)e.textContent=txt;return e;}
+function renderTable(box,cols,rows,emptyTxt){
+  box.textContent="";
+  if(!rows.length){box.appendChild(el("div","empty",emptyTxt));return;}
+  const t=el("table"),thead=el("thead"),hr=el("tr");
+  cols.forEach(c=>hr.appendChild(el("th","",c)));thead.appendChild(hr);t.appendChild(thead);
+  const tb=el("tbody");
+  rows.forEach(r=>{const tr=el("tr");r.forEach(c=>tr.appendChild(c));tb.appendChild(tr);});
+  t.appendChild(tb);box.appendChild(t);
+}
+async function poll(){
+  try{
+    const r=await fetch("/_wocloud/status.json",{cache:"no-store"});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    const d=await r.json();
+    $("dot").className="dot";
+    $("uptime").textContent="up "+fmtDur(d.service.uptime_s);
+    $("updated").textContent="updated "+new Date(d.service.now*1000).toLocaleTimeString();
+    if(d.quota){
+      const tot=d.quota.used_bytes+d.quota.avail_bytes,pct=tot>0?(100*d.quota.used_bytes/tot):0;
+      $("quotaVal").textContent=fmtBytes(d.quota.used_bytes)+" / "+fmtBytes(tot);
+      $("quotaSub").textContent="Free "+fmtBytes(d.quota.avail_bytes)+" ("+pct.toFixed(1)+"% used)";
+      $("quotaBar").style.width=pct.toFixed(1)+"%";
+    }else{$("quotaVal").textContent="Unavailable";$("quotaSub").textContent="No quota data yet";$("quotaBar").style.width="0%";}
+    const st=d.client.stats||{};
+    $("bytesVal").textContent="In "+fmtBytes(d.webdav.bytes_in)+" · Out "+fmtBytes(d.webdav.bytes_out);
+    $("bytesSub").textContent="upload2C parts ok "+(st.upload_parts_ok||0)+" · retries "+(st.upload_part_retries||0)+" · purged "+(st.recycle_purged||0);
+    $("authVal").textContent=d.client.has_access_token?(d.client.has_refresh_token?"Token + Refresh Ready":"Access Only"):"No Token";
+    const refTs=d.client.session_updated_at?new Date(d.client.session_updated_at*1000).toLocaleString():"n/a";
+    $("authSub").textContent="API calls "+(st.api_calls||0)+" · refreshes "+(st.token_refreshes||0)+" · saved "+refTs;
+    const w=d.webdav, hitTot=w.cache_hits+w.cache_misses, hitPct=hitTot?(100*w.cache_hits/hitTot).toFixed(1)+"%":"n/a";
+    $("cacheVal").textContent=w.dir_cache_entries+" dirs · "+hitPct+" hit";
+    $("cacheSub").textContent="dl_cache "+w.dl_cache_entries+" · zero "+w.zero_files+" · 4444 "+w.blocked_4444+" · tmp "+w.active_tmps;
+    renderTable($("uploadsBox"),["File","Size","Parts","Progress","Rate","Retries","Elapsed"],(d.client.active_uploads||[]).map(u=>{
+      const pct=u.total_parts?Math.min(100,100*u.parts_done/u.total_parts):0;
+      const bar=el("div","bar");const fill=el("div");fill.style.width=pct.toFixed(1)+"%";bar.appendChild(fill);
+      const pc=el("td","",pct.toFixed(1)+"% ");pc.appendChild(bar);
+      return [el("td","mono",u.remote_name),el("td","",fmtBytes(u.file_size)),el("td","",u.parts_done+"/"+u.total_parts),pc,el("td","",fmtBytes(u.rate_bps)+"/s"),el("td","",String(u.retries)),el("td","",fmtDur(u.elapsed_s))];
+    }),"No active upload2C transfers.");
+    renderTable($("reqsBox"),["Method","Path","Elapsed"],(d.active_requests||[]).map(q=>[
+      el("td","",q.method),el("td","mono",q.path),el("td","",fmtDur(q.elapsed_s))
+    ]),"No active WebDAV requests.");
+    const cb=$("countsBox");cb.textContent="";
+    Object.entries(w.requests||{}).forEach(([k,v])=>cb.appendChild(el("span","pill",k+": "+v)));
+    Object.entries(w.errors||{}).forEach(([k,v])=>cb.appendChild(el("span","pill",k+": "+v)));
+    if(!cb.childNodes.length)cb.appendChild(el("span","empty","No requests recorded yet."));
+    renderTable($("eventsBox"),["Time","Level","Op","Path","Detail","Duration"],(d.recent_events||[]).slice().reverse().map(ev=>{
+      const lv=el("td");lv.appendChild(el("span","tag "+ev.level,ev.level.toUpperCase()));
+      return [el("td","",new Date(ev.ts*1000).toLocaleTimeString()),lv,el("td","",ev.op),el("td","mono",ev.path),el("td","mono",ev.detail||""),el("td","",ev.elapsed_ms!=null?ev.elapsed_ms+" ms":"-")];
+    }),"No events recorded yet.");
+  }catch(e){$("dot").className="dot err";$("updated").textContent="poll error: "+e.message;}
+}
+$("toggleBtn").onclick=()=>{paused=!paused;$("toggleBtn").textContent=paused?"Resume":"Pause";if(!paused)poll();};
+$("refreshBtn").onclick=()=>poll();
+$("flushBtn").onclick=async()=>{
+  try{
+    const r=await fetch("/_wocloud/cache/clear",{method:"POST",headers:{"X-Wocloud-Ops":"1"}});
+    if(!r.ok)throw new Error("HTTP "+r.status);
+    poll();
+  }catch(e){$("updated").textContent="flush error: "+e.message;}
+};
+poll();
+setInterval(()=>{if(!paused)poll();},2500);
+</script>
+</body>
+</html>

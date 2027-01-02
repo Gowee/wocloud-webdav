@@ -1,5 +1,5 @@
 import asyncio
-from collections import OrderedDict
+from collections import Counter, OrderedDict, deque
 import contextlib
 from datetime import datetime, timedelta, timezone
 import email.utils
@@ -36,6 +36,8 @@ TEMP_PREFIXES = (".wctmp-", ".wcmv-", ".wcbak-")
 MAX_CACHED_DIRS = 2048
 MAX_DL_CACHE = 4096
 MAX_NAME_LEN = 100
+DASHBOARD_HTML_PATH = Path(__file__).with_name("dashboard.html")
+DASHBOARD_HTML = DASHBOARD_HTML_PATH.read_text(encoding="utf-8") if DASHBOARD_HTML_PATH.exists() else ""
 
 
 def is_internal_temp(name: str) -> bool:
@@ -129,12 +131,155 @@ class WoCloudWebDAV:
         self._active_tmps: set[Path] = set()
         self._storage_cache: Optional[tuple[float, int, int]] = None
         self._blocked_4444: OrderedDict[str, None] = OrderedDict()
+        self._cache_epoch: int = 0
+        self._started_at: float = time.time()
+        self._req_counts: Counter[str] = Counter()
+        self._error_counts: Counter[str] = Counter()
+        self._cache_hits: int = 0
+        self._cache_misses: int = 0
+        self._bytes_in: int = 0
+        self._bytes_out: int = 0
+        self._active_requests: dict[str, dict[str, Any]] = {}
+        self._recent_events: deque[dict[str, Any]] = deque(maxlen=60)
         self.purge_trash_on_delete = os.environ.get("WOCLOUD_PURGE_TRASH_ON_DELETE", "").strip().lower() in (
             "1",
             "true",
             "yes",
         )
         self._load_zero_files()
+
+    def _record_event(
+        self,
+        level: str,
+        op: str,
+        path: str,
+        detail: str = "",
+        elapsed_ms: Optional[int] = None,
+    ) -> None:
+        self._recent_events.append(
+            {
+                "ts": round(time.time(), 3),
+                "level": level,
+                "op": op,
+                "path": path[:200],
+                "detail": detail[:200],
+                "elapsed_ms": elapsed_ms,
+            }
+        )
+
+    def _note_put(self, request: web.Request, total: int, mode: str, t0: float) -> None:
+        self._bytes_in += total
+        self._record_event(
+            "info",
+            "PUT",
+            request.path,
+            f"{mode} {total} B",
+            elapsed_ms=int((time.monotonic() - t0) * 1000),
+        )
+
+    def clear_caches(self) -> dict[str, int]:
+        cleared = {
+            "dir_cache_entries": len(self._dir_cache),
+            "dl_cache_entries": len(self._dl_cache),
+            "blocked_4444": len(self._blocked_4444),
+            "storage_cache": 1 if self._storage_cache is not None else 0,
+        }
+        self._cache_epoch += 1
+        self._dir_cache.clear()
+        for k in list(self._dir_gen):
+            lock = self._dir_locks.get(k)
+            if lock is not None and lock.locked():
+                self._dir_gen[k] += 1
+            else:
+                self._dir_gen.pop(k, None)
+        self._dl_cache.clear()
+        self._blocked_4444.clear()
+        self._storage_cache = None
+        self._record_event("info", "cache_clear", "/_wocloud/cache/clear", json.dumps(cleared))
+        return cleared
+
+    async def status_payload(self) -> dict[str, Any]:
+        quota = await self._get_quota_bytes()
+        snap_fn = getattr(self.client, "metrics_snapshot", None)
+        client_snap = snap_fn() if callable(snap_fn) else {
+            "has_access_token": bool(getattr(self.client, "access_token", "")),
+            "has_refresh_token": bool(getattr(self.client, "refresh_token", "")),
+            "session_updated_at": getattr(self.client, "session_updated_at", None),
+            "stats": {},
+            "active_uploads": [],
+        }
+        now = time.time()
+        active_reqs = [
+            {
+                "method": r["method"],
+                "path": r["path"],
+                "elapsed_s": round(max(now - r["started_at"], 0.0), 1),
+            }
+            for r in self._active_requests.values()
+        ]
+        return {
+            "service": {
+                "now": round(now, 3),
+                "uptime_s": round(max(now - self._started_at, 0.0), 1),
+            },
+            "quota": (
+                {"used_bytes": quota[0], "avail_bytes": quota[1]}
+                if quota is not None
+                else None
+            ),
+            "client": client_snap,
+            "webdav": {
+                "requests": dict(self._req_counts),
+                "errors": dict(self._error_counts),
+                "bytes_in": self._bytes_in,
+                "bytes_out": self._bytes_out,
+                "cache_hits": self._cache_hits,
+                "cache_misses": self._cache_misses,
+                "dir_cache_entries": len(self._dir_cache),
+                "dl_cache_entries": len(self._dl_cache),
+                "zero_files": sum(len(v) for v in self._zero_by_parent.values()),
+                "blocked_4444": len(self._blocked_4444),
+                "active_tmps": len(self._active_tmps),
+            },
+            "active_requests": active_reqs,
+            "recent_events": list(self._recent_events),
+        }
+
+    async def handle_dashboard(self, request: web.Request, path: str) -> web.Response:
+        m = request.method.upper()
+        no_store = {"Cache-Control": "no-store"}
+        if path == "/_wocloud" and m in ("GET", "HEAD"):
+            if not DASHBOARD_HTML:
+                return web.Response(status=404, text="dashboard.html missing", headers=no_store)
+            return web.Response(
+                status=200,
+                text="" if m == "HEAD" else DASHBOARD_HTML,
+                content_type="text/html",
+                charset="utf-8",
+                headers=no_store,
+            )
+        if path == "/_wocloud/status.json" and m in ("GET", "HEAD"):
+            if m == "HEAD":
+                return web.Response(status=200, content_type="application/json", charset="utf-8", headers=no_store)
+            return web.json_response(await self.status_payload(), headers=no_store)
+        if path == "/_wocloud/healthz" and m in ("GET", "HEAD"):
+            has_access = len(getattr(self.client, "access_token", "")) >= 16
+            has_refresh = bool(getattr(self.client, "refresh_token", ""))
+            ok = has_access or has_refresh
+            status = 200 if ok else 503
+            if m == "HEAD":
+                return web.Response(status=status, content_type="application/json", charset="utf-8", headers=no_store)
+            return web.json_response({"ok": ok, "has_refresh_token": has_refresh}, status=status, headers=no_store)
+        if path == "/_wocloud/cache/clear" and m == "POST":
+            if request.headers.get("X-Wocloud-Ops") != "1":
+                return web.Response(status=403, text="Missing X-Wocloud-Ops header")
+            origin = request.headers.get("Origin") or request.headers.get("Referer")
+            if origin and request.host:
+                if urllib.parse.urlsplit(origin).netloc.lower() != request.host.lower():
+                    return web.Response(status=403, text="Cross-origin request rejected")
+            cleared = self.clear_caches()
+            return web.json_response({"ok": True, "cleared": cleared}, headers=no_store)
+        return web.Response(status=404, headers=no_store)
 
     def _remember_4444(self, name: str) -> None:
         key = name.casefold()
@@ -161,13 +306,15 @@ class WoCloudWebDAV:
         get_info = getattr(self.client, "get_storage_info", None)
         if get_info is None:
             return None
+        epoch_before = self._cache_epoch
         try:
             info = await get_info()
             used = int(info.get("usedSpace") or 0)
             total = int(info.get("allSpace") or 0)
             if total > 0:
                 avail = max(0, total - used)
-                self._storage_cache = (now, used, avail)
+                if self._cache_epoch == epoch_before:
+                    self._storage_cache = (now, used, avail)
                 return used, avail
         except Exception as e:
             log.debug("Failed to query WoCloud storage quota: %s", e)
@@ -465,6 +612,7 @@ class WoCloudWebDAV:
         if not bypass_cache:
             cached = self._dir_cache.get(dir_id)
             if cached and (time.monotonic() - cached[0]) < self.cache_ttl:
+                self._cache_hits += 1
                 self._dir_cache.move_to_end(dir_id)
                 return dict(cached[2])
         async with self._get_dir_lock(dir_id):
@@ -475,12 +623,15 @@ class WoCloudWebDAV:
         if not bypass_cache:
             cached = self._dir_cache.get(dir_id)
             if cached and (time.monotonic() - cached[0]) < self.cache_ttl:
+                self._cache_hits += 1
                 self._dir_cache.move_to_end(dir_id)
                 return cached[2]
+        self._cache_misses += 1
+        epoch_before = self._cache_epoch
         gen_before = self._dir_gen.get(dir_id, 0)
         res = await self.client.list_dir(dir_id)
         mapping = self._build_mapping(dir_id, res)
-        if self._dir_gen.get(dir_id, 0) == gen_before:
+        if self._cache_epoch == epoch_before and self._dir_gen.get(dir_id, 0) == gen_before:
             self._store_dir_cache(dir_id, gen_before, mapping)
         return mapping
 
@@ -534,11 +685,13 @@ class WoCloudWebDAV:
             if cached and (time.monotonic() - cached[0]) < 300 and cached[1] != failed_url:
                 self._dl_cache.move_to_end(fid)
                 return cached[1]
+            epoch_before = self._cache_epoch
             url = await self.client.get_download_url(fid)
-            self._dl_cache[fid] = (time.monotonic(), url)
-            self._dl_cache.move_to_end(fid)
-            while len(self._dl_cache) > MAX_DL_CACHE:
-                self._dl_cache.popitem(last=False)
+            if self._cache_epoch == epoch_before:
+                self._dl_cache[fid] = (time.monotonic(), url)
+                self._dl_cache.move_to_end(fid)
+                while len(self._dl_cache) > MAX_DL_CACHE:
+                    self._dl_cache.popitem(last=False)
             return url
 
     def _build_propfind_xml(
@@ -713,6 +866,7 @@ class WoCloudWebDAV:
                     try:
                         async for chunk in upstream.content.iter_chunked(256 * 1024):
                             await resp.write(chunk)
+                            self._bytes_out += len(chunk)
                         await resp.write_eof()
                     except asyncio.CancelledError:
                         raise
@@ -907,6 +1061,7 @@ class WoCloudWebDAV:
         tmp_path = Path(tmp_name)
         self._active_tmps.add(tmp_path)
         purge_ids: set[str] = set()
+        t_put0 = time.monotonic()
         try:
             with os.fdopen(tmp_fd, "wb") as f:
                 async for chunk in request.content.iter_chunked(1024 * 1024):
@@ -950,6 +1105,7 @@ class WoCloudWebDAV:
                     self._cache_upsert_locked(parent_id, name, self._zero_item(parent_id, name, ts_ms))
                     status_code = 201 if cur is None else 204
                 await self._purge_recycle_best_effort(purge_ids)
+                self._note_put(request, 0, "zero", t_put0)
                 return web.Response(status=status_code)
 
             # New files & known-4444 names go straight to upload2C (no .wctmp, no Rename, no 4444 check).
@@ -973,6 +1129,7 @@ class WoCloudWebDAV:
                     if not is_overwrite and self._has_zero(parent_id, name) and actual_name != name:
                         self._pop_zero(parent_id, name)
                     self._finalize_committed_file_locked(parent_id, found, actual_name, total, cur)
+                    self._note_put(request, total, "direct", t_put0)
                     return web.Response(status=204 if is_overwrite else 201)
 
             tmp_remote = f".wctmp-{uuid.uuid4().hex[:12]}"
@@ -1072,6 +1229,7 @@ class WoCloudWebDAV:
                 return web.Response(status=409)
             if not need_direct_upload:
                 await self._purge_recycle_best_effort(purge_ids)
+                self._note_put(request, total, "swap", t_put0)
                 return web.Response(status=status_code)
 
             # Purge deleted .wctmp before fallback upload2C
@@ -1079,6 +1237,7 @@ class WoCloudWebDAV:
             purge_ids.clear()
 
             log.info("Rename hit WoCloud 4444 for %r; falling back to direct upload2C", name)
+            self._record_event("warn", "PUT_4444", request.path, "fallback to direct upload2C")
             try:
                 direct_res = await self.client.upload_file(tmp_path, parent_id, remote_name=name)
             except Exception:
@@ -1107,6 +1266,7 @@ class WoCloudWebDAV:
                 self._finalize_committed_file_locked(parent_id, found, actual_name, total, pre_cur)
                 status_code = 201 if pre_cur is None else 204
             await self._purge_recycle_best_effort(purge_ids)
+            self._note_put(request, total, "direct_4444", t_put0)
             return web.Response(status=status_code)
         finally:
             if purge_ids:
@@ -1324,31 +1484,60 @@ class WoCloudWebDAV:
         return web.Response(status=resp_status)
 
     async def dispatch(self, request: web.Request) -> web.StreamResponse:
+        clean_path = "/" + "/".join(s for s in request.path.split("/") if s)
+        if clean_path == "/_wocloud" or clean_path.startswith("/_wocloud/"):
+            return await self.handle_dashboard(request, clean_path)
         m = request.method.upper()
+        self._req_counts[m] += 1
+        req_id = uuid.uuid4().hex[:8]
+        t0 = time.monotonic()
+        self._active_requests[req_id] = {
+            "method": m,
+            "path": request.path,
+            "started_at": time.time(),
+        }
         try:
             if m == "OPTIONS":
-                return await self.handle_options(request)
-            if m == "PROPFIND":
-                return await self.handle_propfind(request)
-            if m in ("GET", "HEAD"):
-                return await self.handle_get_head(request)
-            if m == "MKCOL":
-                return await self.handle_mkcol(request)
-            if m == "PUT":
-                return await self.handle_put(request)
-            if m == "DELETE":
-                return await self.handle_delete(request)
-            if m == "MOVE":
-                return await self.handle_move(request)
-            return web.Response(status=405)
+                resp = await self.handle_options(request)
+            elif m == "PROPFIND":
+                resp = await self.handle_propfind(request)
+            elif m in ("GET", "HEAD"):
+                resp = await self.handle_get_head(request)
+            elif m == "MKCOL":
+                resp = await self.handle_mkcol(request)
+            elif m == "PUT":
+                resp = await self.handle_put(request)
+            elif m == "DELETE":
+                resp = await self.handle_delete(request)
+            elif m == "MOVE":
+                resp = await self.handle_move(request)
+            else:
+                resp = web.Response(status=405)
+            if resp.status >= 500:
+                self._error_counts["http_5xx"] += 1
+            elif resp.status >= 400 and resp.status not in (404, 405):
+                self._error_counts["http_4xx"] += 1
+            return resp
         except ValueError as e:
+            self._error_counts["http_4xx"] += 1
+            self._record_event("warn", m, request.path, type(e).__name__, int((time.monotonic() - t0) * 1000))
             return web.Response(status=400, text=str(e))
         except WoCloudAPIError as e:
+            self._error_counts[f"api_{e.code}"] += 1
+            if e.http_status >= 500:
+                self._error_counts["http_5xx"] += 1
+            else:
+                self._error_counts["http_4xx"] += 1
+            self._record_event("warn", m, request.path, f"{e.op}:{e.code}", int((time.monotonic() - t0) * 1000))
             log.warning("Upstream API error on %s %s: %s", m, request.path, e)
             return web.Response(status=e.http_status, text=str(e))
-        except Exception:
+        except Exception as e:
+            self._error_counts["http_5xx"] += 1
+            self._record_event("error", m, request.path, type(e).__name__, int((time.monotonic() - t0) * 1000))
             log.exception("WebDAV error on %s %s", m, request.path)
             return web.Response(status=502, text="upstream error")
+        finally:
+            self._active_requests.pop(req_id, None)
 
 
 async def main() -> None:

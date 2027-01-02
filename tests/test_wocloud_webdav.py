@@ -2,6 +2,7 @@ import asyncio
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -855,6 +856,154 @@ class ClientUnitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNotNone(extracted)
                 self.assertEqual(extracted["id"], "W1")
                 self.assertEqual(extracted["fileVersion"], "2")
+
+    async def test_observability_dashboard_healthz_and_cache_clear(self):
+        fake = FakeWoCloudClient()
+        fake.dirs["0"]["existing.txt"] = {
+            "id": "ex1",
+            "fid": "fid-ex1",
+            "name": "existing.txt",
+            "size": 5,
+            "type": 1,
+        }
+        fake.contents["fid-ex1"] = b"hello"
+
+        with tempfile.TemporaryDirectory() as td:
+            dav = WoCloudWebDAV(
+                fake,  # type: ignore[arg-type]
+                tmp_dir=Path(td) / "tmp",
+                zero_path=Path(td) / "zero.json",
+                cache_ttl=60.0,
+            )
+            app = web.Application(client_max_size=0)
+            app.router.add_route("*", "/{tail:.*}", dav.dispatch)
+            async with TestServer(app) as srv, aiohttp.ClientSession() as sess:
+                base = str(srv.make_url("")).rstrip("/")
+                async with sess.get(f"{base}/_wocloud") as r:
+                    self.assertEqual(r.status, 200)
+                    html = await r.text()
+                    self.assertIn("WoCloud WebDAV Bridge", html)
+                    self.assertIn("/_wocloud/status.json", html)
+                async with sess.head(f"{base}/_wocloud") as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.get(f"{base}//_wocloud/") as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.get(f"{base}/_wocloud/healthz") as r:
+                    self.assertEqual(r.status, 503)
+                    self.assertFalse((await r.json())["ok"])
+                # Short/corrupt access token must still report 503 to match _ensure_token()
+                fake.access_token = "short"
+                async with sess.get(f"{base}/_wocloud/healthz") as r:
+                    self.assertEqual(r.status, 503)
+                fake.access_token = "fake_tok_1234567890"
+                async with sess.get(f"{base}/_wocloud/healthz") as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue((await r.json())["ok"])
+
+                # Perform WebDAV ops (including zero-byte PUT) to populate metrics, cache, and recent_events
+                async with sess.request("PROPFIND", f"{base}/", headers={"Depth": "1"}) as r:
+                    self.assertEqual(r.status, 207)
+                async with sess.put(f"{base}/zero.txt", data=b"") as r:
+                    self.assertEqual(r.status, 201)
+                async with sess.put(f"{base}/up.bin", data=b"abc123") as r:
+                    self.assertEqual(r.status, 201)
+
+                dl_app = web.Application()
+
+                async def serve_dl(req: web.Request) -> web.Response:
+                    fid = req.match_info["fid"]
+                    return web.Response(body=fake.contents[fid])
+
+                dl_app.router.add_get("/{fid}", serve_dl)
+                async with TestServer(dl_app) as dl_srv, aiohttp.ClientSession() as dl_sess:
+                    fake.get_download_url = mock.AsyncMock(side_effect=lambda fid, space_type="0": str(dl_srv.make_url(f"/{fid}")))  # type: ignore[method-assign]
+                    fake.download_http = mock.AsyncMock(return_value=dl_sess)  # type: ignore[method-assign]
+                    async with sess.get(f"{base}/up.bin") as r:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(await r.read(), b"abc123")
+                # Reserved path must not pass through to MKCOL/PROPFIND
+                async with sess.request("MKCOL", f"{base}//_wocloud") as r:
+                    self.assertEqual(r.status, 404)
+
+                async with sess.get(f"{base}/_wocloud/status.json") as r:
+                    self.assertEqual(r.status, 200)
+                    raw_text = await r.text()
+                    self.assertNotIn("fake_tok_1234567890", raw_text)
+                    data = json.loads(raw_text)
+                    self.assertGreaterEqual(data["webdav"]["bytes_in"], 6)
+                    self.assertGreaterEqual(data["webdav"]["bytes_out"], 6)
+                    self.assertGreaterEqual(data["webdav"]["dir_cache_entries"], 1)
+                    self.assertEqual(data["quota"]["used_bytes"], 5)
+                    self.assertTrue(any(ev["op"] == "PUT" and ev["path"] == "/up.bin" for ev in data["recent_events"]))
+                    self.assertTrue(any(ev["op"] == "PUT" and ev["path"] == "/zero.txt" for ev in data["recent_events"]))
+
+                # Missing X-Wocloud-Ops header or cross-origin Referer/Origin must be blocked
+                async with sess.post(f"{base}/_wocloud/cache/clear") as r:
+                    self.assertEqual(r.status, 403)
+                async with sess.post(
+                    f"{base}/_wocloud/cache/clear",
+                    headers={"X-Wocloud-Ops": "1", "Referer": "http://evil.example/page"},
+                ) as r:
+                    self.assertEqual(r.status, 403)
+
+                # In-flight list_dir when clear_caches() runs must NOT repopulate _dir_cache
+                entered = asyncio.Event()
+                proceed = asyncio.Event()
+                orig_list_dir = fake.list_dir
+
+                async def slow_list_dir(dir_id="0", space_type="0"):
+                    if str(dir_id) == "0":
+                        entered.set()
+                        await proceed.wait()
+                    return await orig_list_dir(dir_id, space_type)
+
+                fake.list_dir = slow_list_dir  # type: ignore[method-assign]
+                bypass_task = asyncio.create_task(dav.get_children("0", bypass_cache=True))
+                await entered.wait()
+                async with sess.post(
+                    f"{base}/_wocloud/cache/clear",
+                    headers={"X-Wocloud-Ops": "1"},
+                ) as r:
+                    self.assertEqual(r.status, 200)
+                    clr = await r.json()
+                    self.assertTrue(clr["ok"])
+                    self.assertGreaterEqual(clr["cleared"]["dir_cache_entries"], 1)
+                proceed.set()
+                await bypass_task
+                fake.list_dir = orig_list_dir  # type: ignore[method-assign]
+                self.assertNotIn("0", dav._dir_cache)
+
+                # Zero-byte marker must survive clear_caches()
+                async with sess.request("HEAD", f"{base}/zero.txt") as r:
+                    self.assertEqual(r.status, 200)
+                async with sess.get(f"{base}/_wocloud/status.json") as r:
+                    self.assertEqual((await r.json())["quota"]["used_bytes"], 11)
+
+                # Client metrics_snapshot tracks in-flight upload2C progress cleanly and leaks no secrets
+                with tempfile.TemporaryDirectory() as ctd:
+                    sp = Path(ctd) / "session.json"
+                    sp.write_text(json.dumps({"access_token": "tok_secret_abc", "refresh_token": "ref_secret_xyz"}))
+                    c = WoCloudClient(session_path=sp)
+                    try:
+                        c.active_uploads["u1"] = {
+                            "id": "u1",
+                            "remote_name": "big.tar.zst",
+                            "directory_id": "0",
+                            "file_size": 1000,
+                            "parts_done": 1,
+                            "total_parts": 4,
+                            "bytes_sent": 250,
+                            "retries": 1,
+                            "started_at": time.time() - 5.0,
+                        }
+                        snap = c.metrics_snapshot()
+                        snap_json = json.dumps(snap)
+                        self.assertNotIn("tok_secret_abc", snap_json)
+                        self.assertNotIn("ref_secret_xyz", snap_json)
+                        self.assertTrue(snap["has_access_token"])
+                        self.assertEqual(snap["active_uploads"][0]["parts_done"], 1)
+                    finally:
+                        await c.close()
 
 
 if __name__ == "__main__":

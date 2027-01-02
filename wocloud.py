@@ -161,6 +161,17 @@ class WoCloudClient:
         self.refresh_token: str = ""
         self.device_no: str = str(uuid.uuid4())
         self.user_info: dict[str, Any] = {}
+        self.session_updated_at: Optional[int] = None
+        self.stats: dict[str, int] = {
+            "api_calls": 0,
+            "token_refreshes": 0,
+            "token_refresh_failures": 0,
+            "upload_parts_ok": 0,
+            "upload_part_retries": 0,
+            "upload_bytes_sent": 0,
+            "recycle_purged": 0,
+        }
+        self.active_uploads: dict[str, dict[str, Any]] = {}
         self._refresh_lock = asyncio.Lock()
         self._session_lock = asyncio.Lock()
         self._http: Optional[aiohttp.ClientSession] = None
@@ -176,18 +187,22 @@ class WoCloudClient:
             self.refresh_token = data.get("refresh_token", "")
             self.device_no = data.get("device_no") or self.device_no
             self.user_info = data.get("user_info", {})
+            updated_at = data.get("updated_at")
+            self.session_updated_at = int(updated_at) if updated_at is not None else None
         except Exception as e:
             log.warning("Failed to load %s: %s", self.session_path, e)
 
     def save_session(self) -> None:
         self.session_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        now_ts = int(time.time())
+        self.session_updated_at = now_ts
         payload = json.dumps(
             {
                 "access_token": self.access_token,
                 "refresh_token": self.refresh_token,
                 "device_no": self.device_no,
                 "user_info": self.user_info,
-                "updated_at": int(time.time()),
+                "updated_at": now_ts,
             },
             ensure_ascii=False,
             indent=2,
@@ -358,8 +373,10 @@ class WoCloudClient:
                 self.access_token = tok["access_token"]
                 self.refresh_token = tok["refresh_token"]
                 self.save_session()
+                self.stats["token_refreshes"] += 1
                 log.info("Access token refreshed successfully")
                 return True
+            self.stats["token_refresh_failures"] += 1
             log.error("AppRefreshToken failed: %s", rsp.get("RSP_CODE"))
             return False
 
@@ -399,6 +416,7 @@ class WoCloudClient:
             retry_after: Optional[str] = None
             data: Optional[dict[str, Any]] = None
             try:
+                self.stats["api_calls"] += 1
                 async with s.post(
                     f"{BASE_API}/wohome/dispatcher",
                     json=envelope,
@@ -457,6 +475,7 @@ class WoCloudClient:
             retry_after: Optional[str] = None
             data: Any = None
             try:
+                self.stats["api_calls"] += 1
                 async with s.post(
                     f"{BASE_API}{path}",
                     json=body,
@@ -702,6 +721,7 @@ class WoCloudClient:
         if str(del_rsp.get("RSP_CODE", "")) != "0000":
             log.warning("DeleteRecycleData returned %s", del_rsp.get("RSP_CODE"))
             return 0
+        self.stats["recycle_purged"] += len(delete_nos)
         return len(delete_nos)
 
     async def move_items(
@@ -810,6 +830,10 @@ class WoCloudClient:
                         raise RuntimeError(f"upload2C HTTP {resp.status} at part {idx + 1}/{total_part}")
                     elif resp.status in TRANSIENT_HTTP_STATUSES and attempt + 1 < MAX_UPLOAD_PART_ATTEMPTS:
                         retry_after = resp.headers.get("Retry-After")
+                        self.stats["upload_part_retries"] += 1
+                        active = self.active_uploads.get(unique_id)
+                        if active is not None:
+                            active["retries"] += 1
                         log.warning(
                             "Transient upload2C HTTP %s at part %d/%d (attempt %d/%d); retrying",
                             resp.status,
@@ -833,10 +857,20 @@ class WoCloudClient:
                                 _map_code_to_http(code),
                             )
                         else:
+                            self.stats["upload_parts_ok"] += 1
+                            self.stats["upload_bytes_sent"] += len(data_bytes)
+                            active = self.active_uploads.get(unique_id)
+                            if active is not None:
+                                active["parts_done"] += 1
+                                active["bytes_sent"] += len(data_bytes)
                             return part_res
             except (aiohttp.ClientError, aiohttp.ContentTypeError, asyncio.TimeoutError, json.JSONDecodeError) as e:
                 if attempt + 1 >= MAX_UPLOAD_PART_ATTEMPTS:
                     raise
+                self.stats["upload_part_retries"] += 1
+                active = self.active_uploads.get(unique_id)
+                if active is not None:
+                    active["retries"] += 1
                 log.warning(
                     "Transient upload2C error (%s) at part %d/%d (attempt %d/%d); retrying",
                     type(e).__name__,
@@ -878,6 +912,17 @@ class WoCloudClient:
                 raise ValueError("WoCloud upload2C does not support 0-byte files")
 
             total_part = (file_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+            self.active_uploads[unique_id] = {
+                "id": unique_id,
+                "remote_name": name,
+                "directory_id": str(directory_id),
+                "file_size": file_size,
+                "parts_done": 0,
+                "total_parts": total_part,
+                "bytes_sent": 0,
+                "retries": 0,
+                "started_at": time.time(),
+            }
 
             async def run_part(idx: int) -> dict[str, Any]:
                 async with sem:
@@ -894,25 +939,55 @@ class WoCloudClient:
                         total_part,
                     )
 
-            # Upload parts 1..N-1 concurrently (3-way like official client), then final part N last
-            # so server-side assembly sees all prior parts and returns the authoritative completion response.
-            if total_part > 1:
-                tasks = [asyncio.create_task(run_part(idx)) for idx in range(total_part - 1)]
-                try:
-                    await asyncio.gather(*tasks)
-                except BaseException:
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-            last_res = await run_part(total_part - 1)
+            try:
+                # Upload parts 1..N-1 concurrently (3-way like official client), then final part N last
+                # so server-side assembly sees all prior parts and returns the authoritative completion response.
+                if total_part > 1:
+                    tasks = [asyncio.create_task(run_part(idx)) for idx in range(total_part - 1)]
+                    try:
+                        await asyncio.gather(*tasks)
+                    except BaseException:
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                last_res = await run_part(total_part - 1)
+            finally:
+                self.active_uploads.pop(unique_id, None)
 
         out = dict(last_res)
         item = _extract_upload_item(last_res, name=name, file_size=file_size, parent_id=str(directory_id))
         if item is not None:
             out["_item"] = item
         return out
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        """Return sanitized client telemetry and active upload progress (never exposes credentials)."""
+        now = time.time()
+        uploads = []
+        for entry in self.active_uploads.values():
+            elapsed = max(now - entry["started_at"], 0.001)
+            uploads.append(
+                {
+                    "id": entry["id"],
+                    "remote_name": entry["remote_name"],
+                    "file_size": entry["file_size"],
+                    "parts_done": entry["parts_done"],
+                    "total_parts": entry["total_parts"],
+                    "bytes_sent": entry["bytes_sent"],
+                    "retries": entry["retries"],
+                    "elapsed_s": round(elapsed, 1),
+                    "rate_bps": int(entry["bytes_sent"] / elapsed),
+                }
+            )
+        return {
+            "has_access_token": bool(self.access_token),
+            "has_refresh_token": bool(self.refresh_token),
+            "session_updated_at": self.session_updated_at,
+            "stats": dict(self.stats),
+            "active_uploads": uploads,
+        }
 
 
 async def _cli_login(phone: str) -> None:

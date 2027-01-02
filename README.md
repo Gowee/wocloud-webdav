@@ -18,6 +18,7 @@ Compared to the Web SPA (`pan.wo.cn`), the PC desktop client protocol provides:
 - **Correct timestamps**: parses WoCloud's `YYYYMMDDHHMMSS` (UTC+8) timestamps into RFC 1123 GMT dates.
 - **Streamed `GET`/`HEAD` proxy**: forwards `Range` requests with `Accept-Encoding: identity` to avoid CDN compression/offset mismatches.
 - **Dual-view ready**: mount `wocloud-dav:` (plain) and `wocloud-crypt:` (encrypted subfolder) simultaneously against one WebDAV instance.
+- **Built-in observability & ops endpoints**: `GET /_wocloud` (served from `dashboard.html`), `GET /_wocloud/status.json` (telemetry JSON: active `upload2C` part progress, requests, quota, retries, cache stats, recent events), `GET /_wocloud/healthz` (`200`/`503` token readiness check), and `POST /_wocloud/cache/clear` (non-destructive cache flush requiring `X-Wocloud-Ops: 1`) on loopback (`ssh -L 18080:127.0.0.1:18080 <host>`).
 - **Automatic `4444` sensitive-word handling**: `upload2C` natively skips `RenameFileOrDirectory`'s `RSP_CODE 4444` censor filter, preserving 100% native filenames for offline `rclone copy --crypt-remote` decryption (`CreateDirectory` still rejects `4444` names with HTTP `400`).
 
 ## Quick Start
